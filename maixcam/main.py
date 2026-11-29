@@ -7,8 +7,26 @@ Wiring:
 """
 from __future__ import annotations
 
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+import sys
 import time
+import types
+
+if not __package__:
+    _pkg_dir = str(Path(__file__).resolve().parent)
+    _pkg_name = "_maixcam_app"
+    _pkg = sys.modules.get(_pkg_name)
+    if _pkg is None or list(getattr(_pkg, "__path__", ())) != [_pkg_dir]:
+        for _mod_name in [k for k in sys.modules if k == _pkg_name or k.startswith(f"{_pkg_name}.")]:
+            del sys.modules[_mod_name]
+        _pkg = types.ModuleType(_pkg_name)
+        _pkg.__package__ = _pkg_name
+        _pkg.__path__ = [_pkg_dir]
+        _pkg.__spec__ = ModuleSpec(_pkg_name, loader=None, is_package=True)
+        _pkg.__spec__.submodule_search_locations = [_pkg_dir]
+        sys.modules[_pkg_name] = _pkg
+    __package__ = _pkg_name
 
 from .config import RescueVisionConfig
 from .protocol import (

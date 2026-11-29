@@ -325,6 +325,7 @@ def extract_lab_surfaces(
     img: Any,
     cfg: RescueVisionConfig,
     labels: Sequence[str] = _SURFACE_LABELS,
+    roi: Optional[Tuple[int, int, int, int]] = None,
 ) -> List[Blob]:
     """Fast C++ LAB extraction for safe zones and purple ramp (merge=False keeps own/opp separate)."""
     surfaces: List[Blob] = []
@@ -332,14 +333,15 @@ def extract_lab_surfaces(
         thresh = cfg.lab_thresholds.get(label)
         if not thresh:
             continue
-        min_px = _min_area_for_label(label, cfg)
-        found = _find_blobs_unit_stride(
-            img,
-            [tuple(thresh)],
-            pixels_threshold=min_px,
-            area_threshold=min_px,
-            merge=False,
-        )
+        min_px = cfg.min_hazard_pixels if roi is not None else _min_area_for_label(label, cfg)
+        kwargs: dict[str, Any] = {
+            "pixels_threshold": min_px,
+            "area_threshold": min_px,
+            "merge": False,
+        }
+        if roi is not None:
+            kwargs["roi"] = roi
+        found = _find_blobs_unit_stride(img, [tuple(thresh)], **kwargs)
         for item in found:
             bx = int(item.x())
             by = int(item.y())
@@ -350,6 +352,172 @@ def extract_lab_surfaces(
                 continue
             surfaces.append(Blob(label, bx, by, bw, bh, px, min(1.0, px / float(bw * bh))))
     return surfaces
+
+
+def refine_yolo_zone_with_lab(
+    img: Any,
+    zone: Blob,
+    cfg: RescueVisionConfig,
+    extract_front_ramp: bool = True,
+) -> Tuple[Blob, Optional[Blob]]:
+    """Refine a 6-class YOLO whole-zone box with black-divider X and front purple ramp strip.
+
+    - Divider localization: finds the two interior colored LAB halves separated by the 20 mm
+      black divider (falling back to a tall vertical black strip in the zone's middle band);
+      if no divider is detected (e.g. planar mat), leaves ``divider_x=None`` so ``vision.py``
+      falls back to ``zone.cx``.
+    - Front approach ramp extraction: scans the lower interior horizontal span (20%..80% of
+      ``zone.w``) to avoid the left/right vertical walls of a 4-sided 3D purple frame, then
+      measures the full-width front purple ramp strip strictly below the interior mat.
+    """
+    fw, fh = cfg.frame_width, cfg.frame_height
+    zx1 = max(0, min(fw - 1, zone.x))
+    zy1 = max(0, min(fh - 1, zone.y))
+    zx2 = max(zx1 + 1, min(fw, zone.x2))
+    zy2 = max(zy1 + 1, min(fh, zone.y2))
+    zw = zx2 - zx1
+    zh = zy2 - zy1
+
+    divider_x: Optional[float] = None
+    interior_mats: List[Tuple[int, int, int, int, int]] = []  # (x, y, w, h, px)
+
+    zone_thresh = cfg.lab_thresholds.get(zone.label)
+    if zone_thresh and zw >= 16 and zh >= 10:
+        min_half_px = max(20, min(cfg.min_block_pixels, int(0.04 * zw * zh)))
+        raw_mats = _find_blobs_unit_stride(
+            img,
+            [tuple(zone_thresh)],
+            roi=(zx1, zy1, zw, zh),
+            pixels_threshold=min_half_px,
+            area_threshold=min_half_px,
+            merge=False,
+        )
+        for item in raw_mats:
+            mx, my = int(item.x()), int(item.y())
+            mw, mh = max(1, int(item.w())), max(1, int(item.h()))
+            mpx = int(item.pixels())
+            if mpx >= min_half_px:
+                interior_mats.append((mx, my, mw, mh, mpx))
+        interior_mats.sort(key=lambda t: t[4], reverse=True)
+
+        if len(interior_mats) >= 2:
+            a, b = sorted((interior_mats[0], interior_mats[1]), key=lambda t: t[0] + 0.5 * t[2])
+            ax1, ay1, aw, ah, apx = a
+            bx1, by1, bw, bh, bpx = b
+            ax2, ay2 = ax1 + aw, ay1 + ah
+            bx2, by2 = bx1 + bw, by1 + bh
+            acx, acy = ax1 + 0.5 * aw, ay1 + 0.5 * ah
+            bcx, bcy = bx1 + 0.5 * bw, by1 + 0.5 * bh
+            v_overlap = min(ay2, by2) - max(ay1, by1)
+            gap_x = bx1 - ax2
+            area_ratio = min(apx, bpx) / float(max(1, max(apx, bpx)))
+            if (
+                (bcx - acx) > abs(bcy - acy)
+                and v_overlap >= 0.40 * min(ah, bh)
+                and area_ratio >= 0.25
+                and -int(0.10 * zw) <= gap_x <= int(0.35 * zw)
+            ):
+                cand_div = 0.5 * (ax2 + bx1)
+                if zx1 + 0.20 * zw <= cand_div <= zx1 + 0.80 * zw:
+                    divider_x = cand_div
+
+    # Fallback: detect tall vertical black divider strip inside the middle 50% of the safe zone.
+    black_thresh = cfg.lab_thresholds.get("black")
+    if divider_x is None and black_thresh and zw >= 20 and zh >= 14:
+        rx1 = zx1 + int(0.25 * zw)
+        ry1 = zy1 + int(0.12 * zh)
+        rw = max(1, int(0.50 * zw))
+        rh = max(1, int(0.76 * zh))
+        min_bar_px = max(12, int(0.008 * zw * zh))
+        raw_bars = _find_blobs_unit_stride(
+            img,
+            [tuple(black_thresh)],
+            roi=(rx1, ry1, rw, rh),
+            pixels_threshold=min_bar_px,
+            area_threshold=min_bar_px,
+            merge=True,
+        )
+        best_bar_cx: Optional[float] = None
+        best_dist = float("inf")
+        for item in raw_bars:
+            bx, by = int(item.x()), int(item.y())
+            bw, bh = max(1, int(item.w())), max(1, int(item.h()))
+            if bh >= 0.45 * zh and bw <= 0.25 * zw and bh >= 1.5 * bw:
+                bcx = bx + 0.5 * bw
+                dist = abs(bcx - zone.cx)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_bar_cx = bcx
+        if best_bar_cx is not None:
+            divider_x = best_bar_cx
+
+    refined_zone = Blob(
+        label=zone.label,
+        x=zone.x,
+        y=zone.y,
+        w=zone.w,
+        h=zone.h,
+        pixels=zone.pixels,
+        density=zone.density,
+        in_corral=zone.in_corral,
+        in_sweep=zone.in_sweep,
+        from_yolo=zone.from_yolo,
+        score=zone.score,
+        divider_x=divider_x,
+    )
+
+    front_ramp: Optional[Blob] = None
+    purple_thresh = cfg.lab_thresholds.get("purple_ramp")
+    if extract_front_ramp and purple_thresh and zw >= 16 and zh >= 10:
+        max_gap = max(0, int(cfg.ramp_home_max_gap_px))
+        mid_x = zx1 + int(0.20 * zw)
+        mid_w = max(1, int(0.60 * zw))
+        lower_floor_y = zy1 + int(0.35 * zh)
+        search_y1 = zy1 + int(0.50 * zh)
+        if interior_mats:
+            mat_y2 = max(m[1] + m[3] for m in interior_mats[:2])
+            if lower_floor_y < mat_y2 < zy2:
+                search_y1 = max(lower_floor_y, mat_y2 - 2)
+        search_y2 = min(fh, zy2 + max_gap)
+        search_h = search_y2 - search_y1
+        if search_h >= 2:
+            core_min_px = max(12, cfg.min_ramp_pixels // 5)
+            core_blobs = _find_blobs_unit_stride(
+                img,
+                [tuple(purple_thresh)],
+                roi=(mid_x, search_y1, mid_w, search_h),
+                pixels_threshold=core_min_px,
+                area_threshold=core_min_px,
+                merge=True,
+            )
+            if core_blobs:
+                core = max(core_blobs, key=lambda b: int(b.pixels()))
+                cy1 = int(core.y())
+                cy2 = cy1 + max(1, int(core.h()))
+                cw = max(1, int(core.w()))
+                if cy1 > lower_floor_y and cw >= max(6, int(0.35 * mid_w)):
+                    strip_x1 = max(0, zx1 - 4)
+                    strip_x2 = min(fw, zx2 + 4)
+                    strip_y2 = min(search_y2, cy2 + 2)
+                    full_blobs = _find_blobs_unit_stride(
+                        img,
+                        [tuple(purple_thresh)],
+                        roi=(strip_x1, cy1, max(1, strip_x2 - strip_x1), max(1, strip_y2 - cy1)),
+                        pixels_threshold=cfg.min_ramp_pixels,
+                        area_threshold=cfg.min_ramp_pixels,
+                        merge=True,
+                    )
+                    if full_blobs:
+                        fb = max(full_blobs, key=lambda b: int(b.pixels()))
+                        rx, ry = int(fb.x()), int(fb.y())
+                        rw, rh = max(1, int(fb.w())), max(1, int(fb.h()))
+                        rpx = int(fb.pixels())
+                        if rpx >= cfg.min_ramp_pixels and ry > lower_floor_y:
+                            front_ramp = Blob(
+                                "purple_ramp", rx, ry, rw, rh, rpx, min(1.0, rpx / float(rw * rh))
+                            )
+
+    return refined_zone, front_ramp
 
 
 def extract_lab_cyan_backup(
@@ -573,13 +741,45 @@ class HybridVisionExtractor:
         yolo_blobs = detections_to_blobs(resolved, self.cfg)
 
         yolo_surface_labels = {b.label for b in yolo_blobs if b.label in _SURFACE_LABELS}
+        model_surface_labels = {
+            lbl
+            for raw_lbl in self.detector.labels
+            if (lbl := normalize_yolo_label(str(raw_lbl), self.cfg)) in _SURFACE_LABELS
+        }
         if self.cfg.yolo_use_lab_surfaces:
             # Prefer pixel-accurate LAB boundaries for red/blue safe zones and purple ramp.
             yolo_blobs = [b for b in yolo_blobs if b.label not in _SURFACE_LABELS]
             surfaces = extract_lab_surfaces(aligned_img, self.cfg, _SURFACE_LABELS)
+            lab_surfaces_for_unknown = surfaces
         else:
-            missing = [lbl for lbl in _SURFACE_LABELS if lbl not in yolo_surface_labels]
-            surfaces = extract_lab_surfaces(aligned_img, self.cfg, missing) if missing else []
+            # 6-class YOLO mode: keep YOLO whole-zone boxes, localize the 20 mm black divider
+            # and front purple ramp strip inside each detected zone, and NEVER fall back to LAB
+            # for zone classes that the loaded YOLO model already predicts (avoids red-wall /
+            # blue-stool LAB false positives when no safe zone is in view).
+            refined_blobs: List[Blob] = []
+            extracted_ramps: List[Blob] = []
+            yolo_has_ramp = "purple_ramp" in yolo_surface_labels
+            for b in yolo_blobs:
+                if b.label in ("red_zone", "blue_zone"):
+                    ref_zone, front_ramp = refine_yolo_zone_with_lab(
+                        aligned_img, b, self.cfg, extract_front_ramp=(not yolo_has_ramp)
+                    )
+                    refined_blobs.append(ref_zone)
+                    if front_ramp is not None:
+                        extracted_ramps.append(front_ramp)
+                else:
+                    refined_blobs.append(b)
+            yolo_blobs = refined_blobs
+
+            # Only query LAB for surfaces NOT supported by the loaded YOLO model (e.g. purple_ramp
+            # on a 6-class model, or red/blue/purple on a 4/5-class block-only model).
+            unsupported = [lbl for lbl in _SURFACE_LABELS if lbl not in model_surface_labels]
+            if extracted_ramps:
+                unsupported = [lbl for lbl in unsupported if lbl != "purple_ramp"]
+            surfaces = list(extracted_ramps) + (
+                extract_lab_surfaces(aligned_img, self.cfg, unsupported) if unsupported else []
+            )
+            lab_surfaces_for_unknown = None
 
         blobs: List[Blob] = list(yolo_blobs) + list(surfaces)
 
@@ -589,8 +789,18 @@ class HybridVisionExtractor:
                 blobs.extend(extract_lab_cyan_backup(aligned_img, self.cfg, existing_cyan))
             if self.cfg.hybrid_lab_unknown_backup:
                 known_objects = [b for b in blobs if b.label in _BLOCK_LABELS]
-                all_surfaces = [b for b in blobs if b.label in _SURFACE_LABELS]
-                blobs.extend(extract_lab_unknown_backup(aligned_img, self.cfg, known_objects, all_surfaces))
+                # Use ROI-scoped pixel-measured LAB surfaces (never density=1.0 YOLO boxes or
+                # full-frame hollow purple rings) so calibrated ramp/zone pixels do not trigger
+                # false unknowns while foreign objects sitting on top are still caught.
+                if lab_surfaces_for_unknown is not None:
+                    near_surfaces = lab_surfaces_for_unknown
+                else:
+                    near_surfaces = []
+                    for near_roi in (tuple(self.cfg.near_corral_roi), tuple(self.cfg.near_sweep_roi)):
+                        near_surfaces.extend(
+                            extract_lab_surfaces(aligned_img, self.cfg, _SURFACE_LABELS, roi=near_roi)
+                        )
+                blobs.extend(extract_lab_unknown_backup(aligned_img, self.cfg, known_objects, near_surfaces))
 
         return blobs, aligned_img, True
 

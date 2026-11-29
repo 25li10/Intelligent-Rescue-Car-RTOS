@@ -71,6 +71,7 @@ class Blob:
     in_sweep: Optional[bool] = None
     from_yolo: bool = False
     score: Optional[float] = None
+    divider_x: Optional[float] = None
 
     @property
     def cx(self) -> float:
@@ -492,13 +493,13 @@ class RescueVisionProcessor:
             self.cfg.material_half_on_left_red if team == TEAM_RED else self.cfg.material_half_on_left_blue
         )
         want_left = (not carrying_casualty) if material_left else carrying_casualty
-        divider_x = home.cx
+        divider_x = float(home.divider_x) if home.divider_x is not None else home.cx
         margin = float(self.cfg.half_match_margin_px)
         left_bounds = (float(home.x), divider_x - margin)
         right_bounds = (divider_x + margin, float(home.x2))
         if want_left:
-            return left_bounds, right_bounds, home.x + 0.25 * home.w
-        return right_bounds, left_bounds, home.x + 0.75 * home.w
+            return left_bounds, right_bounds, 0.5 * (home.x + divider_x)
+        return right_bounds, left_bounds, 0.5 * (divider_x + home.x2)
 
     def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
         """Return (half_x1, half_x2, aim_x) strictly inside own target half past the 20 mm divider."""
@@ -557,6 +558,56 @@ class RescueVisionProcessor:
             mis[idx] += 1
         return (tgt[0], tgt[1], tgt[2]), (oth[0], oth[1], oth[2]), (mis[0], mis[1], mis[2])
 
+    def _select_own_home_blob(self, own_zones: List[Blob]) -> Optional[Blob]:
+        """Return the whole safe-zone blob, merging two LAB halves split by the 20 mm black divider."""
+        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        yolo_zones = [z for z in own_zones if z.from_yolo and z.pixels >= min_yolo_zone_px]
+        if yolo_zones:
+            return max(yolo_zones, key=lambda z: (z.score or 0.0, z.pixels))
+
+        min_half_px = max(1, self.cfg.min_zone_pixels // 2)
+        lab_zones = sorted(
+            (z for z in own_zones if not z.from_yolo and z.pixels >= min_half_px),
+            key=lambda z: z.pixels,
+            reverse=True,
+        )
+        if len(lab_zones) >= 2:
+            a, b = sorted((lab_zones[0], lab_zones[1]), key=lambda z: z.cx)
+            v_overlap = min(a.y2, b.y2) - max(a.y, b.y)
+            min_h = max(1, min(a.h, b.h))
+            max_h = max(1, max(a.h, b.h))
+            gap_x = b.x - a.x2
+            max_div_gap = max(self.cfg.half_match_margin_px * 2, int(0.35 * max(a.w, b.w)))
+            area_ratio = min(a.pixels, b.pixels) / float(max(1, max(a.pixels, b.pixels)))
+            total_px = a.pixels + b.pixels
+            if (
+                total_px >= self.cfg.min_zone_pixels
+                and v_overlap >= 0.50 * min_h
+                and (min_h / float(max_h)) >= 0.55
+                and area_ratio >= 0.35
+                and 0 <= gap_x <= max_div_gap
+                and (b.cx - a.cx) > abs(b.cy - a.cy)
+            ):
+                ux1 = min(a.x, b.x)
+                uy1 = min(a.y, b.y)
+                ux2 = max(a.x2, b.x2)
+                uy2 = max(a.y2, b.y2)
+                uw = max(1, ux2 - ux1)
+                uh = max(1, uy2 - uy1)
+                return Blob(
+                    label=a.label,
+                    x=ux1,
+                    y=uy1,
+                    w=uw,
+                    h=uh,
+                    pixels=total_px,
+                    density=min(1.0, total_px / float(uw * uh)),
+                    from_yolo=False,
+                    divider_x=0.5 * (a.x2 + b.x),
+                )
+        full_lab = [z for z in lab_zones if z.pixels >= self.cfg.min_zone_pixels]
+        return full_lab[0] if full_lab else None
+
     def _evaluate_home_zone(
         self,
         zones: List[Blob],
@@ -567,30 +618,50 @@ class RescueVisionProcessor:
         own_label = "red_zone" if team == TEAM_RED else ("blue_zone" if team == TEAM_BLUE else "")
         opp_label = "blue_zone" if team == TEAM_RED else ("red_zone" if team == TEAM_BLUE else "")
 
-        own_zones = [z for z in zones if z.label == own_label and z.pixels >= self.cfg.min_zone_pixels]
-        opp_zones = [z for z in zones if z.label == opp_label and z.pixels >= self.cfg.min_zone_pixels]
+        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        own_zones = [z for z in zones if z.label == own_label]
+        opp_zones = [
+            z
+            for z in zones
+            if z.label == opp_label
+            and z.pixels >= (min_yolo_zone_px if z.from_yolo else self.cfg.min_zone_pixels)
+        ]
         opp_near = any(z.y2 >= self.cfg.opponent_zone_near_y for z in opp_zones)
 
-        if not own_zones:
+        home = self._select_own_home_blob(own_zones)
+        if home is None:
             return None, None, False, opp_near, 0, 0
-
-        home = max(own_zones, key=lambda z: z.pixels)
         half_x1, half_x2, aim_x = self._target_half_bounds(home, team, carrying_casualty)
         home_err_mrad = self.bearing_mrad(aim_x)
 
         # Associate a purple ramp horizontally overlapping own safe zone AND vertically adjacent
         # to home's lower approach edge; fail closed if none or multiple ambiguous ramps match.
+        # For 6-class YOLO whole-zone boxes (which enclose the 3D purple frame), allow up to max_gap
+        # of outer-box bottom padding while keeping the ramp strictly in the lower approach band.
         max_gap = max(0, int(self.cfg.ramp_home_max_gap_px))
-        assoc_ramps = [
-            r
-            for r in ramps
-            if r.x < home.x2
-            and r.x2 > home.x
-            and r.y > home.y
-            and r.y >= home.y2 - max(r.h, max_gap)
-            and r.y <= home.y2 + max_gap
-            and r.y2 >= home.y2 - max_gap
-        ]
+        if home.from_yolo:
+            min_ramp_y = max(home.y + int(0.35 * home.h), home.y2 - max_gap)
+            assoc_ramps = [
+                r
+                for r in ramps
+                if r.x < home.x2
+                and r.x2 > home.x
+                and r.y > home.y + int(0.35 * home.h)
+                and r.y >= home.y2 - r.h - max_gap
+                and r.y <= home.y2 + max_gap
+                and r.y2 >= min_ramp_y
+            ]
+        else:
+            assoc_ramps = [
+                r
+                for r in ramps
+                if r.x < home.x2
+                and r.x2 > home.x
+                and r.y > home.y
+                and r.y >= home.y2 - max(r.h, max_gap)
+                and r.y <= home.y2 + max_gap
+                and r.y2 >= home.y2 - max_gap
+            ]
         assoc_ramp = assoc_ramps[0] if len(assoc_ramps) == 1 else None
         ramp_y = assoc_ramp.y2 if assoc_ramp is not None else home.y2
         home_dist_mm = self.estimate_far_distance_mm(ramp_y)

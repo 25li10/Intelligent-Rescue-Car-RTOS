@@ -25,11 +25,17 @@
 
 ## 3. 部署与启动
 
-将 `maixcam/` 目录拷贝至 MaixCAM（例如 `/root/rescue/maixcam/`），模型文件（`.mud` 与 `.cvimodel` 同目录）拷贝至 `/root/models/`，然后启动：
+将 `maixcam/` 目录完整拷贝至 MaixCAM（例如 `/root/rescue/maixcam/`，或通过 MaixVision 打包安装为独立 App `/maixapp/apps/<app_name>/`），模型文件（`.mud` 与 `.cvimodel` 同目录）拷贝至 `/root/models/`，然后任选以下方式启动：
 
 ```bash
+# 方式 1：模块方式启动（在 maixcam/ 上一级目录）
 python3 -m maixcam.main
+
+# 方式 2：直接运行脚本 / MaixCAM 桌面 App 启动（支持任意 App 目录名，无需外层包名）
+python3 /maixapp/apps/<app_name>/main.py
 ```
+
+> 若通过 MaixVision 打包 App，务必确保同目录下包含 `main.py`、`config.py`、`protocol.py`、`ui.py`、`vision.py`、`yolo.py`（不能只上传单个 `main.py`）。
 
 右侧触屏按钮：
 - `RED` / `BLUE`：选择本轮红/蓝方（DM-MC02 板载 WS2812 同步回显队色）。
