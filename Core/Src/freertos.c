@@ -82,6 +82,7 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName);
 
 /* USER CODE BEGIN 4 */
+/* 任务栈溢出时由 FreeRTOS 调用，交给统一的故障处理入口。 */
 void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
 {
   (void)xTask;
@@ -97,7 +98,9 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-
+  /* main() 已完成应用初始化。这里创建三个任务，回到 main() 后才启动调度。 */
+  /* 就绪任务按优先级运行。controlTask 优先处理电机，imuTask 更新姿态，
+     statusTask 在较低优先级处理灯光和通信。各循环用 osDelayUntil 等待下个周期。 */
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
@@ -124,6 +127,8 @@ void MX_FREERTOS_Init(void) {
   controlTaskHandle = osThreadNew(StartControlTask, NULL, &controlTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+  /* IMU 任务在用户区创建。三个任务都创建成功后，主程序才能继续启动调度。 */
+  /* osThreadNew 返回 NULL 表示创建失败。这里统一进入故障处理，避免部分任务缺失时发车。 */
   imuTaskHandle = osThreadNew(StartImuTask, NULL, &imuTask_attributes);
   if (controlTaskHandle == NULL || statusTaskHandle == NULL || imuTaskHandle == NULL)
   {
@@ -139,10 +144,10 @@ void MX_FREERTOS_Init(void) {
 
 /* USER CODE BEGIN Header_StartStatusTask */
 /**
-* @brief Function implementing the statusTask thread.
-* @param argument: Not used
-* @retval None
-*/
+ * @brief 状态任务入口，先初始化 USB CDC，再进入 10 ms 状态循环。
+ * @param argument RTOS 传入的任务参数，当前未使用。
+ * @details 任务循环负责 WS2812、串口接收恢复和 MaixCAM 遥测。
+ */
 /* USER CODE END Header_StartStatusTask */
 void StartStatusTask(void *argument)
 {
@@ -156,9 +161,9 @@ void StartStatusTask(void *argument)
 
 /* USER CODE BEGIN Header_StartControlTask */
 /**
-  * @brief  Function implementing the controlTask thread.
-  * @param  argument: Not used
-  * @retval None
+  * @brief 进入最高应用优先级的 1 ms 控制循环。
+  * @param argument RTOS 传入的任务参数，当前未使用。
+  * @details 控制循环检查供电，更新任务状态机，并向电机和舵机下发指令。
   */
 /* USER CODE END Header_StartControlTask */
 void StartControlTask(void *argument)
@@ -171,6 +176,7 @@ void StartControlTask(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+/* IMU 任务入口。校准成功后以 1 ms 为周期更新姿态，供控制任务读取。 */
 static void StartImuTask(void *argument)
 {
   (void)argument;

@@ -2248,8 +2248,96 @@ static void Test_Round12_Push_Same_Drain_Standstill_Bench_Leave_And_Interrupted_
     }
 }
 
+static void Test_Bench_Square_Sequence_And_Stop()
+{
+    Struct_Mission_Config config{};
+    config.bench_square = true;
+    Class_Rescue_Mission mission(config);
+    assert(mission.On_Set_Config({RESCUE_TEAM_UNSET, 0U, RESCUE_MODE_BENCH_STRAIGHT, 1U}));
+
+    Struct_Mission_Inputs in{};
+    in.hardware_ready = true;
+    in.can_launch = true;
+    in.uart_rx_healthy = false;
+    in.wheels_still = true;
+    in.button_pressed = true;
+    auto out = mission.Update(in);
+    assert(mission.Get_State() == MISSION_BENCH_STRAIGHT);
+    in.button_pressed = false;
+
+    for (unsigned leg = 0U; leg < 4U; ++leg)
+    {
+        assert(out.drive_action == DRIVE_ACTION_START_DISTANCE);
+        assert(out.distance_m == 1.0f);
+        in.chassis_active = true;
+        in.chassis_motion_done = false;
+        in.wheels_still = false;
+        ++in.now_ms;
+        assert(mission.Update(in).drive_action == DRIVE_ACTION_KEEP);
+
+        // Crossing the distance threshold alone cannot start the turn.
+        in.chassis_motion_done = true;
+        ++in.now_ms;
+        assert(mission.Update(in).drive_action == DRIVE_ACTION_KEEP);
+        in.chassis_active = false;
+        ++in.now_ms;
+        assert(mission.Update(in).drive_action == DRIVE_ACTION_KEEP);
+
+        in.wheels_still = true;
+        ++in.now_ms;
+        out = mission.Update(in);
+        assert(out.drive_action == DRIVE_ACTION_START_TURN);
+        assert(out.delta_yaw_rad < -1.5707f && out.delta_yaw_rad > -1.5709f);
+        in.chassis_active = true;
+        in.chassis_motion_done = false;
+        in.wheels_still = false;
+        ++in.now_ms;
+        assert(mission.Update(in).drive_action == DRIVE_ACTION_KEEP);
+        in.chassis_active = false;
+        in.chassis_motion_done = true;
+        in.wheels_still = true;
+        ++in.now_ms;
+        out = mission.Update(in);
+    }
+    assert(out.drive_action == DRIVE_ACTION_IDLE);
+    assert(mission.Get_State() == MISSION_PRE_MATCH);
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_IDLE);
+
+    // An explicit stop at the distance-to-turn boundary must cancel the next turn.
+    in.chassis_motion_done = false;
+    in.button_pressed = true;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_START_DISTANCE);
+    in.chassis_active = true;
+    in.chassis_motion_done = true;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_SOFT_STOP);
+    in.button_pressed = false;
+    in.chassis_active = false;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_IDLE);
+    assert(mission.Get_State() == MISSION_PRE_MATCH);
+
+    // A failed turn must not advance to the next side.
+    in.chassis_motion_done = false;
+    in.button_pressed = true;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_START_DISTANCE);
+    in.button_pressed = false;
+    in.chassis_motion_done = true;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_START_TURN);
+    in.chassis_motion_done = false;
+    in.chassis_motion_aborted = true;
+    ++in.now_ms;
+    assert(mission.Update(in).drive_action == DRIVE_ACTION_EMERGENCY_STOP);
+    assert(mission.Get_State() == MISSION_PRE_MATCH);
+}
+
 int main()
 {
+    Test_Bench_Square_Sequence_And_Stop();
     Test_Freshness_Nonconsecutive_Replay_Wrap_And_Restart();
     Test_Vision_Restart_Evidence();
     Test_Delayed_Vision_Restart_Fences_Pre_Match();

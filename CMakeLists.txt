@@ -65,7 +65,7 @@ include_directories(
 add_definitions(-DDEBUG -DUSE_PWR_LDO_SUPPLY -DUSE_HAL_DRIVER -DSTM32H723xx)
 
 file(
-    GLOB_RECURSE SOURCES "Core/*.*" "Middlewares/*.*" "Drivers/*.*" "USB_DEVICE/*.*"
+    GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "Core/*.*" "Middlewares/*.*" "Drivers/*.*" "USB_DEVICE/*.*"
 
     # User file BEGIN
 

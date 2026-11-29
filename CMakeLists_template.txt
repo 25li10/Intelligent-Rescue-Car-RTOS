@@ -64,7 +64,7 @@ include_directories(
 add_definitions(${defines})
 
 file(
-    GLOB_RECURSE SOURCES ${sources}
+    GLOB_RECURSE SOURCES CONFIGURE_DEPENDS ${sources}
 
     # User file BEGIN
 

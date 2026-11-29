@@ -117,6 +117,8 @@ def resolve_cross_class_conflicts(
       3. Surfaces (zones/ramp) and opponent detections are resolved independently so
          blocks sitting on safe zones or purple ramps are never suppressed.
     """
+    # 先按类别置信度过滤。浅蓝用危险物阈值，重叠时优先保留浅蓝候选。
+    # 两种普通物块重叠且置信度接近时，上报未知物，供近视围框判断。
     filtered: List[YoloDetection] = []
     for det in detections:
         if det.w <= 0 or det.h <= 0:
@@ -419,6 +421,8 @@ def extract_lab_unknown_backup(
 ) -> List[Blob]:
     """Fast inverted-floor near-ROI check for obstacles YOLO was not trained on."""
     raw_fg: List[Blob] = []
+    # 先找几个近视区域里与地板色不同的像素，再扣除已识别物块和场地能够解释的部分。
+    # 剩余前景用未知物上报，可让 STM32 暂缓闭杆。
     for roi in (tuple(cfg.near_corral_roi), tuple(cfg.near_sweep_roi)):
         found = _find_blobs_unit_stride(
             img,
@@ -555,12 +559,15 @@ class HybridVisionExtractor:
         flush the internal NPU pipeline buffer without dropping valid observations during
         gate-settle waits.
         """
+        # LAB 模式直接取当前图像的色块。YOLO 模式走模型推理，再补充场地边界。
         if not self.uses_yolo or self.detector is None:
             self._prev_img = None
             return self._lab_extractor(img, self.cfg, scan_unknown_near=scan_unknown_near), img, True
 
         raw_dets = self.detector.detect(img, self.cfg)
         if self.uses_dual_buff:
+            # 双缓冲下，本次 NPU 返回的是上一帧的结果。保存当前帧给下一次，
+            # 并让 LAB、运动估计与画框都使用同一张对齐的图像。
             aligned_img = self._prev_img
             self._prev_img = img
             if aligned_img is None:
@@ -574,7 +581,7 @@ class HybridVisionExtractor:
 
         yolo_surface_labels = {b.label for b in yolo_blobs if b.label in _SURFACE_LABELS}
         if self.cfg.yolo_use_lab_surfaces:
-            # Prefer pixel-accurate LAB boundaries for red/blue safe zones and purple ramp.
+            # 配置优先用颜色像素来找红蓝安全区和紫坡边界。YOLO 继续提供独立物块和对手车框。
             yolo_blobs = [b for b in yolo_blobs if b.label not in _SURFACE_LABELS]
             surfaces = extract_lab_surfaces(aligned_img, self.cfg, _SURFACE_LABELS)
         else:
@@ -583,6 +590,7 @@ class HybridVisionExtractor:
 
         blobs: List[Blob] = list(yolo_blobs) + list(surfaces)
 
+        # 混合模式在稳定近视时额外扫描浅蓝危险块和未知前景，给围框检查补充证据。
         if self._active_backend == "hybrid" and scan_unknown_near:
             existing_cyan = [b for b in blobs if b.label == "cyan"]
             if self.cfg.hybrid_lab_cyan_backup:
@@ -601,6 +609,8 @@ def build_hybrid_extractor(
     lab_extractor: Any = None,
 ) -> HybridVisionExtractor:
     """Create a ``HybridVisionExtractor``, gracefully handling missing/unloadable models."""
+    # 配置为纯 LAB 时跳过模型加载。配置为 YOLO 或混合模式时，模型读取失败后
+    # 由 yolo_fallback_to_lab 决定回退到 LAB 还是把异常交给调用方。
     if detector is not None:
         return HybridVisionExtractor(cfg, detector=detector, lab_extractor=lab_extractor)
     if cfg.vision_backend == "lab":
