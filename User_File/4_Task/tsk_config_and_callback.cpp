@@ -296,6 +296,16 @@ static bool Vision_Sample_Rx_State(bool &healthy, bool &fault_latched, uint32_t 
     return healthy && !fault_latched;
 }
 
+static void Vision_Record_Rx_Fault_Locked(bool was_healthy_after)
+{
+    Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
+    Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
+    Vision_Rx_Tail = Vision_Rx_Head;
+    Rescue_Mission.On_Uart_Rx_Fault();
+    Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
+    Vision_Rx_Was_Healthy = was_healthy_after;
+}
+
 static bool Vision_Commit_Frame(const Struct_Rescue_Frame &frame, uint32_t now_ms,
                                 uint32_t expected_epoch, uint32_t expected_overflow)
 {
@@ -356,12 +366,7 @@ static bool Vision_Commit_Frame(const Struct_Rescue_Frame &frame, uint32_t now_m
     }
     else
     {
-        Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
-        Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
-        Vision_Rx_Tail = Vision_Rx_Head;
-        Rescue_Mission.On_Uart_Rx_Fault();
-        Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
-        Vision_Rx_Was_Healthy = false;
+        Vision_Record_Rx_Fault_Locked(false);
     }
     __set_PRIMASK(mask);
     if (!commit_ok)
@@ -417,12 +422,7 @@ static bool Vision_Drain_Rx(uint32_t now_ms, uint32_t expected_epoch, uint32_t e
     }
     else
     {
-        Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
-        Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
-        Vision_Rx_Tail = Vision_Rx_Head;
-        Rescue_Mission.On_Uart_Rx_Fault();
-        Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
-        Vision_Rx_Was_Healthy = false;
+        Vision_Record_Rx_Fault_Locked(false);
     }
     __set_PRIMASK(mask);
     if (!tail_ok)
@@ -476,65 +476,122 @@ static int16_t Wrap_Heading_Cdeg(float heading_rad)
     return static_cast<int16_t>(std::clamp(std::lround(deg * 100.0f), -18000L, 18000L));
 }
 
-static void Drive_Control()
+struct Struct_Drive_Sensor_Snapshot
 {
-    std::array<float, 2> angle;
-    std::array<float, 2> speed;
+    uint32_t now_ms = 0U;
+    std::array<float, 2> angle = {};
+    std::array<float, 2> speed = {};
     std::array<uint32_t, 2> fb_seq = {};
     std::array<uint32_t, 2> fb_ms = {};
     bool feedback_fresh = true;
+    bool attitude_fresh = false;
+    bool imu_quiet = false;
+    float heading = 0.0f;
+    float yaw_rate = 0.0f;
+    bool battery_ready = false;
+    bool battery_fault = false;
+    float pack_voltage = 0.0f;
+};
+
+struct Struct_Drive_Commit_Context
+{
+    const Struct_Drive_Sensor_Snapshot *snap = nullptr;
+    bool wheels_still = false;
+    bool can1_ready = false;
+    bool can2_ready = false;
+    bool button_pressed = false;
+    float forward_delta_m = 0.0f;
+    float yaw_delta_rad = 0.0f;
+    bool uart_rx_healthy = false;
+    bool uart_rx_perm_fault = false;
+
+    bool battery_ready = false;
+    bool battery_fault = false;
+    float pack_voltage = 0.0f;
+    bool servos_ready_commit = false;
+    bool can1_bus_off = false;
+    bool can2_bus_off = false;
+    bool can_bus_off = false;
+    bool can_tx_ok = true;
+    bool is_bench_mode = false;
+    bool ready = false;
+    bool can_launch_commit = false;
+    bool reset_parser_after_commit = false;
+    Enum_Mission_State prev_state = MISSION_PRE_MATCH;
+    Struct_Mission_Output cmd{};
+    std::array<float, 2> torque = {};
+};
+
+static void Standstill_Clear_Armed()
+{
+    Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
+    Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
+}
+
+static void Standstill_Poll_Tx_Occurred(uint8_t motor_index)
+{
+    if (!Standstill_Zero_Tx_Armed[motor_index] || Standstill_Zero_Tx_Occurred[motor_index])
+    {
+        return;
+    }
+    FDCAN_HandleTypeDef &can = (motor_index == 0U) ? hfdcan1 : hfdcan2;
+    if (CAN_Is_Tx_Buffer_Occurred(&can, Standstill_Zero_Tx_Buffer[motor_index]))
+    {
+        Standstill_Zero_Tx_Occurred[motor_index] = true;
+    }
+    else if (!HAL_FDCAN_IsTxBufferMessagePending(&can, Standstill_Zero_Tx_Buffer[motor_index]))
+    {
+        // Request cleared without TXBTO (cancelled/reset) -> never transmitted!
+        Standstill_Zero_Tx_Armed[motor_index] = false;
+    }
+}
+
+static bool Standstill_Ready_To_Latch()
+{
+    return Standstill_Zero_Tx_Armed[0] && Standstill_Zero_Tx_Occurred[0] &&
+           Standstill_Zero_Tx_Armed[1] && Standstill_Zero_Tx_Occurred[1] &&
+           CAN_Is_Rx_Fifo0_Empty(&hfdcan1) && CAN_Is_Rx_Fifo0_Empty(&hfdcan2);
+}
+
+static void Drive_Sample_Sensors(Struct_Drive_Sensor_Snapshot &snap)
+{
     bool latch_standstill_now = false;
     std::array<uint32_t, 2> latch_seq = {};
     std::array<uint32_t, 2> latch_ms = {};
     // CAN 中断可以抢占该任务，确保同一轮转角、速度、时间戳与待确认零扭矩发完边界来自同一快照。
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
-    const uint32_t now_ms = HAL_GetTick();
+    snap.now_ms = HAL_GetTick();
+    snap.feedback_fresh = true;
     for (uint8_t i = 0; i < 2; ++i)
     {
-        angle[i] = M2006_Direction[i] * M2006[i].Get_Now_Angle();
-        speed[i] = M2006_Direction[i] * M2006[i].Get_Now_Omega();
-        fb_seq[i] = M2006_Feedback_Seq[i];
-        fb_ms[i] = M2006_Last_Feedback_Ms[i];
-        feedback_fresh &= M2006_Feedback_Received[i] &&
-                          (uint32_t)(now_ms - fb_ms[i]) < M2006_Feedback_Timeout_Ms;
-        if (Standstill_Zero_Tx_Armed[i] && !Standstill_Zero_Tx_Occurred[i])
-        {
-            FDCAN_HandleTypeDef &can = (i == 0U) ? hfdcan1 : hfdcan2;
-            if (CAN_Is_Tx_Buffer_Occurred(&can, Standstill_Zero_Tx_Buffer[i]))
-            {
-                Standstill_Zero_Tx_Occurred[i] = true;
-            }
-            else if (!HAL_FDCAN_IsTxBufferMessagePending(&can, Standstill_Zero_Tx_Buffer[i]))
-            {
-                // Request cleared without TXBTO (cancelled/reset) -> never transmitted!
-                Standstill_Zero_Tx_Armed[i] = false;
-            }
-        }
+        snap.angle[i] = M2006_Direction[i] * M2006[i].Get_Now_Angle();
+        snap.speed[i] = M2006_Direction[i] * M2006[i].Get_Now_Omega();
+        snap.fb_seq[i] = M2006_Feedback_Seq[i];
+        snap.fb_ms[i] = M2006_Last_Feedback_Ms[i];
+        snap.feedback_fresh &= M2006_Feedback_Received[i] &&
+                               (uint32_t)(snap.now_ms - snap.fb_ms[i]) < M2006_Feedback_Timeout_Ms;
+        Standstill_Poll_Tx_Occurred(i);
     }
     if (CAN_Is_Bus_Off_Latched(&hfdcan1) || CAN_Is_Bus_Off_Latched(&hfdcan2))
     {
         // 总线离线会经 HAL_FDCAN_Stop 清空发送请求，立刻失效待确认停稳证明。
-        Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-        Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
+        Standstill_Clear_Armed();
     }
-    else if (Standstill_Zero_Tx_Armed[0] && Standstill_Zero_Tx_Occurred[0] &&
-             Standstill_Zero_Tx_Armed[1] && Standstill_Zero_Tx_Occurred[1] &&
-             CAN_Is_Rx_Fifo0_Empty(&hfdcan1) && CAN_Is_Rx_Fifo0_Empty(&hfdcan2))
+    else if (Standstill_Ready_To_Latch())
     {
         latch_standstill_now = true;
-        latch_seq = fb_seq;
-        latch_ms = fb_ms;
-        Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-        Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
+        latch_seq = snap.fb_seq;
+        latch_ms = snap.fb_ms;
+        Standstill_Clear_Armed();
     }
-    const bool attitude_fresh = Attitude_Valid && (uint32_t)(now_ms - Attitude_Sample_Ms) < 30U;
-    const bool imu_quiet = Imu_Quiet;
-    const float heading = Heading_Rad;
-    const float yaw_rate = Yaw_Rate_Rad_S;
-    bool battery_ready = Battery.Can_Run();
-    bool battery_fault = Battery.Is_Fault_Latched();
-    float pack_voltage = Battery.Get_Pack_Voltage();
+    snap.attitude_fresh = Attitude_Valid && (uint32_t)(snap.now_ms - Attitude_Sample_Ms) < 30U;
+    snap.imu_quiet = Imu_Quiet;
+    snap.heading = Heading_Rad;
+    snap.yaw_rate = Yaw_Rate_Rad_S;
+    snap.battery_ready = Battery.Can_Run();
+    snap.battery_fault = Battery.Is_Fault_Latched();
+    snap.pack_voltage = Battery.Get_Pack_Voltage();
     __set_PRIMASK(primask);
 
     if (latch_standstill_now)
@@ -543,15 +600,17 @@ static void Drive_Control()
     }
     else if (!Rescue_Mission.Is_Standstill_Gate_Pending_Boundary())
     {
-        Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-        Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
+        Standstill_Clear_Armed();
     }
+}
 
+static void Drive_Service_Vision_Rx(uint32_t now_ms, bool &uart_rx_healthy, bool &uart_rx_perm_fault)
+{
     // 1 ms 控制任务仅做非阻塞 RX 健康与纪元检查，绝不阻塞调用 HAL DMA 中止/重初始化；
     // 瞬态 RX 恢复或环缓冲溢出仅失效视觉并抑制运动，留待新帧安全重评估，同时保留诊断位直至 50 ms 遥测发出；
     // 仅永久 DMA 故障锁存（uart_rx_perm_fault）才触发硬故障锁停。
-    bool uart_rx_healthy = false;
-    bool uart_rx_perm_fault = false;
+    uart_rx_healthy = false;
+    uart_rx_perm_fault = false;
     uint32_t uart_rx_epoch = 0U;
     uint32_t uart_rx_overflow = 0U;
     bool need_drain = false;
@@ -563,12 +622,7 @@ static void Drive_Control()
         const bool overflow_occurred = (uart_rx_overflow != Last_Vision_Rx_Overflow_Count);
         if (!uart_rx_healthy || uart_rx_perm_fault || uart_rx_epoch != Last_Uart_Rx_Epoch || overflow_occurred)
         {
-            Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
-            Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
-            Vision_Rx_Tail = Vision_Rx_Head;
-            Rescue_Mission.On_Uart_Rx_Fault();
-            Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
-            Vision_Rx_Was_Healthy = uart_rx_healthy && !uart_rx_perm_fault && !overflow_occurred;
+            Vision_Record_Rx_Fault_Locked(uart_rx_healthy && !uart_rx_perm_fault && !overflow_occurred);
             uart_rx_healthy = false;
             need_parser_reset = true;
         }
@@ -593,7 +647,10 @@ static void Drive_Control()
         uart_rx_healthy = false;
         uart_rx_perm_fault = UART_Is_Rx_Fault_Latched(&huart1);
     }
+}
 
+static void Drive_Service_Servo_Startup(bool battery_ready, bool battery_fault)
+{
     // 舵机控制：等待首帧有效电池采样后再启动 PWM；真实电池故障或 PWM 启动失败则永久锁停。
     if (battery_fault || Servos_Fault_Latched)
     {
@@ -625,14 +682,14 @@ static void Drive_Control()
         Gate_Servo.Disable();
         Pitch_Servo.Disable();
     }
+}
 
-    const bool wheels_still = feedback_fresh && std::fabs(speed[0]) < 0.1f && std::fabs(speed[1]) < 0.1f;
-    const bool can1_ready = Drive_Tx_Ready(hfdcan1);
-    const bool can2_ready = Drive_Tx_Ready(hfdcan2);
-    const bool button_pressed = Drive_Button_Pressed(now_ms);
-
-    float forward_delta_m = 0.0f;
-    float yaw_delta_rad = 0.0f;
+static void Drive_Update_Odometry_Delta(bool feedback_fresh, bool attitude_fresh,
+                                        const std::array<float, 2> &angle, float heading,
+                                        float &forward_delta_m, float &yaw_delta_rad)
+{
+    forward_delta_m = 0.0f;
+    yaw_delta_rad = 0.0f;
     if (feedback_fresh && attitude_fresh)
     {
         if (Drive_Prev_Odom_Valid)
@@ -649,431 +706,467 @@ static void Drive_Control()
     {
         Drive_Prev_Odom_Valid = false;
     }
+}
+
+static void Drive_Commit_Revalidate_Locked(Struct_Drive_Commit_Context &ctx)
+{
+    // 在最终原子提交临界区内使用当前最新滴答重新校验电池、CAN 硬件/中断 Bus-Off 与 UART RX 状态，
+    // 防止采样后推进的 SysTick 或 ADC/CAN/UART 中断造成误超时或与发车/扭矩/供电/遥测提交发生竞态。
+    const uint32_t commit_now_ms = HAL_GetTick();
+    Battery.Check_Timeout(commit_now_ms);
+    ctx.battery_ready = Battery.Can_Run();
+    ctx.battery_fault = Battery.Is_Fault_Latched();
+    ctx.pack_voltage = Battery.Get_Pack_Voltage();
+    Battery_LED_Green = Battery.Get_LED_Green();
+    BSP_Power.Set_DC24_0(ctx.battery_ready);
+    BSP_Power.Set_DC24_1(ctx.battery_ready);
+    BSP_Power.Set_DC5(ctx.battery_ready && Board_Enable_DC5_Rail);
+    if (ctx.battery_fault || Servos_Fault_Latched)
+    {
+        Servos_Fault_Latched = true;
+        Gate_Servo.Disable();
+        Pitch_Servo.Disable();
+    }
+    else if (!ctx.battery_ready)
+    {
+        Gate_Servo.Disable();
+        Pitch_Servo.Disable();
+    }
+    ctx.servos_ready_commit =
+        Servos_Started && !Servos_Fault_Latched && Gate_Servo.Is_Enabled() && Pitch_Servo.Is_Enabled();
+
+    ctx.can1_bus_off = CAN_Consume_Bus_Off(&hfdcan1);
+    ctx.can2_bus_off = CAN_Consume_Bus_Off(&hfdcan2);
+    ctx.can_bus_off = ctx.can1_bus_off || ctx.can2_bus_off;
+    if (ctx.can_bus_off)
+    {
+        Standstill_Clear_Armed();
+        Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
+    }
+
+    bool rx_ok_now = false;
+    bool rx_perm_fault_now = false;
+    uint32_t rx_epoch_now = 0U;
+    uint32_t rx_overflow_now = 0U;
+    Vision_Sample_Rx_State(rx_ok_now, rx_perm_fault_now, rx_epoch_now, rx_overflow_now);
+    const bool rx_overflow_changed = (rx_overflow_now != Last_Vision_Rx_Overflow_Count);
+    if (!rx_ok_now || rx_perm_fault_now || rx_epoch_now != Last_Uart_Rx_Epoch || rx_overflow_changed)
+    {
+        Vision_Record_Rx_Fault_Locked(rx_ok_now && !rx_perm_fault_now && !rx_overflow_changed);
+        ctx.uart_rx_healthy = false;
+        ctx.uart_rx_perm_fault = ctx.uart_rx_perm_fault || rx_perm_fault_now;
+        ctx.reset_parser_after_commit = true;
+    }
+
+    ctx.is_bench_mode = (Rescue_Mission.Get_Run_Mode() == RESCUE_MODE_BENCH_STRAIGHT);
+    ctx.ready = ctx.battery_ready && ctx.snap->feedback_fresh && ctx.snap->attitude_fresh &&
+                ctx.can1_ready && ctx.can2_ready && !ctx.can_bus_off &&
+                (ctx.is_bench_mode || (ctx.servos_ready_commit && !ctx.uart_rx_perm_fault));
+    const bool can_start = ctx.ready && ctx.wheels_still && ctx.snap->imu_quiet;
+    ctx.can_launch_commit = can_start && (ctx.is_bench_mode || ctx.uart_rx_healthy);
+}
+
+static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx)
+{
+    const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
+    if (!ctx.ready)
+    {
+        Straight_Drive.Stop();
+        Chassis_Drive.Emergency_Stop();
+        ctx.torque = {0.0f, 0.0f};
+    }
+    else if (ctx.cmd.drive_action == DRIVE_ACTION_BENCH_STRAIGHT)
+    {
+        Chassis_Drive.Emergency_Stop();
+        if (ctx.prev_state == MISSION_PRE_MATCH && !Straight_Drive.Is_Running())
+        {
+            Straight_Drive.Start(snap.angle, snap.speed, snap.heading, snap.now_ms);
+        }
+        else if (ctx.button_pressed && Straight_Drive.Is_Running())
+        {
+            Straight_Drive.Request_Stop(snap.now_ms);
+        }
+        ctx.torque = Straight_Drive.Update(snap.angle, snap.speed, snap.heading, snap.yaw_rate, snap.now_ms);
+    }
+    else
+    {
+        Straight_Drive.Stop();
+        switch (ctx.cmd.drive_action)
+        {
+        case DRIVE_ACTION_VELOCITY:
+            Chassis_Drive.Set_Velocity(ctx.cmd.linear_mps, ctx.cmd.angular_rad_s, snap.speed, snap.now_ms);
+            break;
+        case DRIVE_ACTION_START_DISTANCE:
+            Chassis_Drive.Start_Distance(ctx.cmd.distance_m, ctx.cmd.speed_mps, snap.angle, snap.speed,
+                                         snap.heading, snap.now_ms, ctx.cmd.motion_timeout_ms);
+            break;
+        case DRIVE_ACTION_START_TURN:
+            Chassis_Drive.Start_Turn(ctx.cmd.delta_yaw_rad, ctx.cmd.angular_rad_s, snap.speed, snap.heading,
+                                     snap.now_ms, ctx.cmd.motion_timeout_ms);
+            break;
+        case DRIVE_ACTION_SOFT_STOP:
+            Chassis_Drive.Request_Stop(snap.now_ms);
+            break;
+        case DRIVE_ACTION_EMERGENCY_STOP:
+        case DRIVE_ACTION_IDLE:
+            Chassis_Drive.Emergency_Stop();
+            break;
+        case DRIVE_ACTION_KEEP:
+        default:
+            break;
+        }
+        ctx.torque = Chassis_Drive.Update(snap.angle, snap.speed, snap.heading, snap.yaw_rate, snap.now_ms);
+    }
+
+    for (uint8_t i = 0; i < 2; ++i)
+    {
+        M2006[i].Set_Target_Torque(M2006_Direction[i] * ctx.torque[i]);
+        M2006[i].TIM_Calculate_PeriodElapsedCallback();
+    }
+}
+
+static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context &ctx)
+{
+    const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
+    const uint16_t desired_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
+    const uint16_t desired_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
+
+    ctx.prev_state = Rescue_Mission.Get_State();
+    Struct_Mission_Inputs mission_in{};
+    mission_in.now_ms = snap.now_ms;
+    mission_in.hardware_ready = ctx.ready;
+    mission_in.can_launch = ctx.can_launch_commit;
+    mission_in.uart_rx_healthy = ctx.is_bench_mode || ctx.uart_rx_healthy;
+    mission_in.button_pressed = ctx.button_pressed;
+    mission_in.chassis_active = (ctx.prev_state == MISSION_BENCH_STRAIGHT)
+                                    ? Straight_Drive.Is_Running()
+                                    : Chassis_Drive.Is_Active();
+    mission_in.wheels_still = ctx.wheels_still;
+    mission_in.chassis_motion_done = Chassis_Drive.Is_Motion_Done();
+    mission_in.chassis_motion_aborted = Chassis_Drive.Is_Motion_Aborted();
+    mission_in.chassis_stalled = Chassis_Drive.Is_Stalled();
+    mission_in.gate_settled = ctx.servos_ready_commit && Gate_Servo.Is_Settled() &&
+                              (Gate_Servo.Get_Target_Us() == desired_gate_us);
+    mission_in.camera_settled = ctx.servos_ready_commit && Pitch_Servo.Is_Settled() &&
+                                (Pitch_Servo.Get_Target_Us() == desired_pitch_us);
+    mission_in.forward_delta_m = ctx.forward_delta_m;
+    mission_in.yaw_delta_rad = ctx.yaw_delta_rad;
+    mission_in.motor_feedback_seq[0] = snap.fb_seq[0];
+    mission_in.motor_feedback_seq[1] = snap.fb_seq[1];
+    mission_in.motor_feedback_ms[0] = snap.fb_ms[0];
+    mission_in.motor_feedback_ms[1] = snap.fb_ms[1];
+    mission_in.use_motor_feedback_seq = true;
+
+    ctx.cmd = Rescue_Mission.Update(mission_in);
+    if (Rescue_Mission.Consume_Pre_Match_Rx_Fence())
+    {
+        // Fence any partial parser state and queued RX bytes from before open/FAR settled.
+        Vision_Rx_Tail = Vision_Rx_Head;
+        ctx.reset_parser_after_commit = true;
+    }
+
+    if (ctx.servos_ready_commit)
+    {
+        Gate_Servo.Set_Target_Us(ctx.cmd.gate_closed ? Gate_Closed_Us : Gate_Open_Us);
+        Pitch_Servo.Set_Target_Us(ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us);
+        Gate_Servo.Update_1ms();
+        Pitch_Servo.Update_1ms();
+    }
+
+    Drive_Compute_Chassis_Torque_Locked(ctx);
+}
+
+static void Drive_Handle_Can_Tx_Fault_Locked(Struct_Drive_Commit_Context &ctx,
+                                             uint8_t can1_status, uint8_t can2_status,
+                                             bool can1_submitted, bool can2_submitted)
+{
+    // CAN 发送失败或提交窗口内发生 Bus-Off：立即取消在途请求、撤销未提交发车或锁停任务，并在健康总线上补发零扭矩。
+    Standstill_Clear_Armed();
+    Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
+    ctx.ready = false;
+    ctx.can_launch_commit = false;
+    Straight_Drive.Stop();
+    Chassis_Drive.Emergency_Stop();
+
+    const uint32_t pending_buf1 = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&hfdcan1);
+    if (pending_buf1 != 0U && HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, pending_buf1))
+    {
+        HAL_FDCAN_AbortTxRequest(&hfdcan1, pending_buf1);
+    }
+    const uint32_t pending_buf2 = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&hfdcan2);
+    if (pending_buf2 != 0U && HAL_FDCAN_IsTxBufferMessagePending(&hfdcan2, pending_buf2))
+    {
+        HAL_FDCAN_AbortTxRequest(&hfdcan2, pending_buf2);
+    }
+
+    const bool nonzero_submitted_to_healthy =
+        (ctx.torque[0] != 0.0f && can1_submitted && !ctx.can1_bus_off) ||
+        (ctx.torque[1] != 0.0f && can2_submitted && !ctx.can2_bus_off);
+    if (ctx.prev_state == MISSION_PRE_MATCH && Rescue_Mission.Get_State() != MISSION_PRE_MATCH)
+    {
+        Rescue_Mission.Abort_Failed_Launch(ctx.snap->now_ms, nonzero_submitted_to_healthy);
+    }
+    else
+    {
+        Rescue_Mission.Fault_Stop(ctx.snap->now_ms);
+    }
+    ctx.torque = {0.0f, 0.0f};
+    for (uint8_t i = 0; i < 2; ++i)
+    {
+        M2006[i].Set_Target_Torque(0.0f);
+        M2006[i].TIM_Calculate_PeriodElapsedCallback();
+    }
+    const bool can1_zero_ok = !ctx.can1_bus_off && Drive_Tx_Ready(hfdcan1);
+    const bool can2_zero_ok = !ctx.can2_bus_off && Drive_Tx_Ready(hfdcan2);
+    if (can1_status == HAL_OK && can1_zero_ok)
+    {
+        CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+    }
+    if (can2_status == HAL_OK && can2_zero_ok)
+    {
+        CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+    }
+}
+
+static void Drive_Submit_Can_Torque_Locked(Struct_Drive_Commit_Context &ctx)
+{
+    bool can1_bus_off_now = ctx.can1_bus_off || CAN_Consume_Bus_Off(&hfdcan1);
+    bool can2_bus_off_now = ctx.can2_bus_off || CAN_Consume_Bus_Off(&hfdcan2);
+    bool can1_submitted = false;
+    bool can2_submitted = false;
+    uint8_t can1_status = HAL_OK;
+    uint8_t can2_status = HAL_OK;
+
+    if (!can1_bus_off_now && !can2_bus_off_now)
+    {
+        if (ctx.can1_ready)
+        {
+            can1_status = CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+            can1_submitted = (can1_status == HAL_OK);
+        }
+        // Recheck BOTH buses between CAN1 and CAN2 submissions (masking CPU IRQs does not freeze FDCAN hardware).
+        can1_bus_off_now = can1_bus_off_now || CAN_Consume_Bus_Off(&hfdcan1);
+        can2_bus_off_now = can2_bus_off_now || CAN_Consume_Bus_Off(&hfdcan2);
+        if (!can1_bus_off_now && !can2_bus_off_now && can1_status == HAL_OK && ctx.can2_ready)
+        {
+            can2_status = CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+            can2_submitted = (can2_status == HAL_OK);
+        }
+    }
+    else if (ctx.can_bus_off)
+    {
+        // Already bus-off BEFORE torque calculation (torque is guaranteed 0.0f); send zero on any healthy ready bus.
+        // If Bus-Off was FIRST detected at the pre-TX recheck above, TX buffers still hold nonzero torque:
+        // skip transmitting here so the late_bus_off fault block regenerates zero-torque payloads first!
+        if (ctx.can1_ready && !can1_bus_off_now)
+        {
+            can1_status = CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+            can1_submitted = (can1_status == HAL_OK);
+        }
+        if (ctx.can2_ready && !can2_bus_off_now)
+        {
+            can2_status = CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
+            can2_submitted = (can2_status == HAL_OK);
+        }
+    }
+
+    // Recheck BOTH buses immediately after submissions to catch a Bus-Off raised during the second TX request.
+    can1_bus_off_now = can1_bus_off_now || CAN_Consume_Bus_Off(&hfdcan1);
+    can2_bus_off_now = can2_bus_off_now || CAN_Consume_Bus_Off(&hfdcan2);
+    const bool late_bus_off = !ctx.can_bus_off && (can1_bus_off_now || can2_bus_off_now);
+    ctx.can1_bus_off = can1_bus_off_now;
+    ctx.can2_bus_off = can2_bus_off_now;
+    ctx.can_bus_off = ctx.can1_bus_off || ctx.can2_bus_off;
+    ctx.can_tx_ok = (can1_status == HAL_OK && can2_status == HAL_OK);
+    if (!ctx.can_tx_ok || late_bus_off)
+    {
+        Drive_Handle_Can_Tx_Fault_Locked(ctx, can1_status, can2_status, can1_submitted, can2_submitted);
+    }
+}
+
+static void Drive_Update_Standstill_Boundary_Locked(const Struct_Drive_Commit_Context &ctx)
+{
+    // Keep the reverse standstill gate closed until BOTH specific zero-torque CAN commands
+    // positively complete transmission (TXBTO == 1, TXBRP == 0, TXBCF == 0) AND BOTH hardware
+    // RX FIFO0 queues are completely empty, so cancelled TXs, bus-off restarts, or buffered
+    // pre-completion RX frames (even with a deferred RX IRQ) can NEVER release the standstill interlock!
+    if (!ctx.can_bus_off && ctx.can_tx_ok && ctx.can1_ready && ctx.can2_ready &&
+        ctx.torque[0] == 0.0f && ctx.torque[1] == 0.0f &&
+        Rescue_Mission.Is_Standstill_Gate_Pending_Boundary())
+    {
+        for (uint8_t i = 0; i < 2; ++i)
+        {
+            FDCAN_HandleTypeDef &can = (i == 0U) ? hfdcan1 : hfdcan2;
+            if (!Standstill_Zero_Tx_Armed[i])
+            {
+                const uint32_t buf = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&can);
+                if (buf != 0U)
+                {
+                    Standstill_Zero_Tx_Buffer[i] = buf;
+                    Standstill_Zero_Tx_Armed[i] = true;
+                    Standstill_Zero_Tx_Occurred[i] = false;
+                }
+            }
+            Standstill_Poll_Tx_Occurred(i);
+        }
+        if (Standstill_Ready_To_Latch())
+        {
+            const uint32_t post_stop_seq[2] = {M2006_Feedback_Seq[0], M2006_Feedback_Seq[1]};
+            const uint32_t post_stop_ms[2] = {M2006_Last_Feedback_Ms[0], M2006_Last_Feedback_Ms[1]};
+            Rescue_Mission.Latch_Standstill_Boundary(post_stop_seq, post_stop_ms);
+            Standstill_Clear_Armed();
+        }
+    }
+    else if (!Rescue_Mission.Is_Standstill_Gate_Pending_Boundary())
+    {
+        Standstill_Clear_Armed();
+    }
+}
+
+static uint8_t Drive_Active_Settle_Gen_Locked(uint16_t status_flags)
+{
+    if ((status_flags & TEL_FLAG_GATE_SETTLED) == 0U ||
+        (status_flags & TEL_FLAG_CAMERA_SETTLED) == 0U)
+    {
+        return 0U;
+    }
+    const Enum_Mission_State state = Rescue_Mission.Get_State();
+    if (state == MISSION_PRE_MATCH &&
+        !Rescue_Mission.Is_Gate_Closed_Cmd() && !Rescue_Mission.Is_Camera_Near_Cmd())
+    {
+        return Rescue_Mission.Get_Pre_Match_Settle_Gen();
+    }
+    if (state == MISSION_CLOSE_GATE_VERIFY &&
+        Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd())
+    {
+        return Rescue_Mission.Get_Gate_Close_Settle_Gen();
+    }
+    if (state == MISSION_DROP_OPEN_AND_PUSH && !Rescue_Mission.Is_Drop_Pushing() &&
+        !Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd())
+    {
+        return Rescue_Mission.Get_Gate_Open_Settle_Gen();
+    }
+    return 0U;
+}
+
+static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Context &ctx)
+{
+    const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
+    // 发布灯光颜色与遥测快照，与本周期决策及 CAN 入队保持同一原子快照。
+    Struct_Rescue_Telemetry tel{};
+    tel.uptime_ms = snap.now_ms;
+    tel.match_elapsed_ms = Rescue_Mission.Get_Match_Elapsed_Ms(snap.now_ms);
+    tel.mission_state = static_cast<uint8_t>(Rescue_Mission.Get_State());
+    tel.team = Rescue_Mission.Get_Team();
+    tel.start_zone = Rescue_Mission.Get_Start_Zone();
+    tel.run_mode = Rescue_Mission.Get_Run_Mode();
+
+    const bool pub_rx_ok = ctx.uart_rx_healthy && UART_Is_Rx_Healthy(&huart1) &&
+                           !UART_Is_Rx_Fault_Latched(&huart1) &&
+                           (Vision_Rx_Overflow_Count == Last_Vision_Rx_Overflow_Count);
+    const uint16_t pub_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
+    const uint16_t pub_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
+    uint16_t status_flags = 0U;
+    if (Rescue_Mission.Is_Config_Locked()) { status_flags |= TEL_FLAG_CONFIG_LOCKED; }
+    if (ctx.battery_ready) { status_flags |= TEL_FLAG_BATTERY_OK; }
+    if (snap.attitude_fresh) { status_flags |= TEL_FLAG_IMU_OK; }
+    if (snap.feedback_fresh) { status_flags |= TEL_FLAG_MOTORS_OK; }
+    if (Rescue_Mission.Is_Vision_Fresh(snap.now_ms) && pub_rx_ok) { status_flags |= TEL_FLAG_VISION_FRESH; }
+    if (Rescue_Mission.Is_First_Green_Unlocked()) { status_flags |= TEL_FLAG_FIRST_GREEN_UNLOCKED; }
+    if (Rescue_Mission.Is_Gate_Closed_Cmd()) { status_flags |= TEL_FLAG_GATE_CLOSED; }
+    if (ctx.servos_ready_commit && Gate_Servo.Is_Settled() && Gate_Servo.Get_Target_Us() == pub_gate_us)
+    {
+        status_flags |= TEL_FLAG_GATE_SETTLED;
+    }
+    if (Rescue_Mission.Is_Camera_Near_Cmd()) { status_flags |= TEL_FLAG_CAMERA_NEAR; }
+    if (ctx.servos_ready_commit && Pitch_Servo.Is_Settled() && Pitch_Servo.Get_Target_Us() == pub_pitch_us)
+    {
+        status_flags |= TEL_FLAG_CAMERA_SETTLED;
+    }
+    if (Chassis_Drive.Is_Stalled()) { status_flags |= TEL_FLAG_STALLED; }
+    if (Rescue_Mission.Is_Link_Alive(snap.now_ms)) { status_flags |= TEL_FLAG_LINK_ALIVE; }
+    if (Rescue_Mission.Is_Carrying_Casualty()) { status_flags |= TEL_FLAG_CARRYING_CASUALTY; }
+    if (Rescue_Mission.Is_Drop_Pushing()) { status_flags |= TEL_FLAG_DROP_PUSHING; }
+    const uint8_t active_settle_gen = Drive_Active_Settle_Gen_Locked(status_flags);
+    status_flags |= static_cast<uint16_t>((active_settle_gen & 0x3U) << TEL_FLAG_SETTLE_GEN_SHIFT);
+    tel.status_flags = status_flags;
+
+    const bool rx_diag_pending = (Uart_Rx_Fault_Event_Seq != Uart_Rx_Fault_Reported_Seq);
+    const bool can_diag_pending = (Can_Tx_Fault_Event_Seq != Can_Tx_Fault_Reported_Seq);
+    uint16_t fault_flags = 0U;
+    if (!ctx.battery_ready) { fault_flags |= FAULT_FLAG_BATTERY; }
+    if (!snap.feedback_fresh) { fault_flags |= FAULT_FLAG_MOTOR_TIMEOUT; }
+    if (!snap.attitude_fresh) { fault_flags |= FAULT_FLAG_IMU_TIMEOUT; }
+    if (!ctx.can1_ready || !ctx.can2_ready || !ctx.can_tx_ok || ctx.can_bus_off || can_diag_pending)
+    {
+        fault_flags |= FAULT_FLAG_CAN_TX;
+    }
+    if (!Rescue_Mission.Is_Vision_Fresh(snap.now_ms)) { fault_flags |= FAULT_FLAG_VISION_TIMEOUT; }
+    if (Servos_Fault_Latched) { fault_flags |= FAULT_FLAG_SERVO; }
+    if (ctx.uart_rx_perm_fault || !pub_rx_ok || rx_diag_pending) { fault_flags |= FAULT_FLAG_UART_RX; }
+    tel.fault_flags = fault_flags;
+
+    tel.battery_mv = (ctx.pack_voltage > 0.0f && std::isfinite(ctx.pack_voltage))
+                         ? static_cast<uint16_t>(std::min(65535.0f, ctx.pack_voltage * 1000.0f))
+                         : 0U;
+    tel.yaw_cdeg = Wrap_Heading_Cdeg(snap.heading);
+    const float lin_mm_s = Chassis_Drive.Get_Linear_Speed_Mps(snap.speed) * 1000.0f;
+    const float ang_mrad_s = Chassis_Drive.Get_Angular_Speed_Rad_S(snap.speed) * 1000.0f;
+    tel.vx_mm_s = static_cast<int16_t>(std::clamp(std::lround(lin_mm_s), -32000L, 32000L));
+    tel.omega_mrad_s = static_cast<int16_t>(std::clamp(std::lround(ang_mrad_s), -32000L, 32000L));
+    tel.delivered_green = Rescue_Mission.Get_Delivered_Green();
+    tel.delivered_black = Rescue_Mission.Get_Delivered_Black();
+    tel.delivered_orange = Rescue_Mission.Get_Delivered_Orange();
+    tel.max_materials_per_trip = Rescue_Mission.Get_Max_Materials_Per_Trip();
+
+    Status_LED_Color =
+        Compute_Status_LED(ctx.battery_ready, ctx.ready && (ctx.is_bench_mode || pub_rx_ok), snap.now_ms);
+    Telemetry_Snapshot = tel;
+    Telemetry_Snapshot_Rx_Seq = Uart_Rx_Fault_Event_Seq;
+    Telemetry_Snapshot_Can_Seq = Can_Tx_Fault_Event_Seq;
+}
+
+static void Drive_Control()
+{
+    Struct_Drive_Sensor_Snapshot snap{};
+    Drive_Sample_Sensors(snap);
+
+    bool uart_rx_healthy = false;
+    bool uart_rx_perm_fault = false;
+    Drive_Service_Vision_Rx(snap.now_ms, uart_rx_healthy, uart_rx_perm_fault);
+    Drive_Service_Servo_Startup(snap.battery_ready, snap.battery_fault);
+
+    Struct_Drive_Commit_Context ctx{};
+    ctx.snap = &snap;
+    ctx.wheels_still =
+        snap.feedback_fresh && std::fabs(snap.speed[0]) < 0.1f && std::fabs(snap.speed[1]) < 0.1f;
+    ctx.can1_ready = Drive_Tx_Ready(hfdcan1);
+    ctx.can2_ready = Drive_Tx_Ready(hfdcan2);
+    ctx.button_pressed = Drive_Button_Pressed(snap.now_ms);
+    ctx.uart_rx_healthy = uart_rx_healthy;
+    ctx.uart_rx_perm_fault = uart_rx_perm_fault;
+    Drive_Update_Odometry_Delta(snap.feedback_fresh, snap.attitude_fresh, snap.angle, snap.heading,
+                                ctx.forward_delta_m, ctx.yaw_delta_rad);
 
     // Atomic critical section (~3 us on 550 MHz H7) pairing final RX generation validation with
     // mission update, servo/chassis/M2006 torque calculation, BOTH FDCAN submissions, standstill
     // TXBTO+FIFO boundary arming, and telemetry/LED publication so no UART error ISR can ever run
     // between validation, match lock, CAN enqueue, and telemetry publication.
-    bool is_bench_mode = false;
-    bool ready = false;
-    bool can_launch_commit = false;
-    bool reset_parser_after_commit = false;
-    Struct_Mission_Output cmd{};
-    std::array<float, 2> torque = {};
     {
         const uint32_t commit_mask = __get_PRIMASK();
         __disable_irq();
-        // 在最终原子提交临界区内使用当前最新滴答重新校验电池、CAN 硬件/中断 Bus-Off 与 UART RX 状态，
-        // 防止采样后推进的 SysTick 或 ADC/CAN/UART 中断造成误超时或与发车/扭矩/供电/遥测提交发生竞态。
-        const uint32_t commit_now_ms = HAL_GetTick();
-        Battery.Check_Timeout(commit_now_ms);
-        battery_ready = Battery.Can_Run();
-        battery_fault = Battery.Is_Fault_Latched();
-        pack_voltage = Battery.Get_Pack_Voltage();
-        Battery_LED_Green = Battery.Get_LED_Green();
-        BSP_Power.Set_DC24_0(battery_ready);
-        BSP_Power.Set_DC24_1(battery_ready);
-        BSP_Power.Set_DC5(battery_ready && Board_Enable_DC5_Rail);
-        if (battery_fault || Servos_Fault_Latched)
-        {
-            Servos_Fault_Latched = true;
-            Gate_Servo.Disable();
-            Pitch_Servo.Disable();
-        }
-        else if (!battery_ready)
-        {
-            Gate_Servo.Disable();
-            Pitch_Servo.Disable();
-        }
-        const bool servos_ready_commit =
-            Servos_Started && !Servos_Fault_Latched && Gate_Servo.Is_Enabled() && Pitch_Servo.Is_Enabled();
-
-        bool can1_bus_off = CAN_Consume_Bus_Off(&hfdcan1);
-        bool can2_bus_off = CAN_Consume_Bus_Off(&hfdcan2);
-        bool can_bus_off = can1_bus_off || can2_bus_off;
-        if (can_bus_off)
-        {
-            Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-            Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
-            Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
-        }
-
-        bool rx_ok_now = false;
-        bool rx_perm_fault_now = false;
-        uint32_t rx_epoch_now = 0U;
-        uint32_t rx_overflow_now = 0U;
-        Vision_Sample_Rx_State(rx_ok_now, rx_perm_fault_now, rx_epoch_now, rx_overflow_now);
-        const bool rx_overflow_changed = (rx_overflow_now != Last_Vision_Rx_Overflow_Count);
-        if (!rx_ok_now || rx_perm_fault_now || rx_epoch_now != Last_Uart_Rx_Epoch || rx_overflow_changed)
-        {
-            Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
-            Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
-            Vision_Rx_Tail = Vision_Rx_Head;
-            Rescue_Mission.On_Uart_Rx_Fault();
-            Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
-            uart_rx_healthy = false;
-            uart_rx_perm_fault = uart_rx_perm_fault || rx_perm_fault_now;
-            Vision_Rx_Was_Healthy = rx_ok_now && !rx_perm_fault_now && !rx_overflow_changed;
-            reset_parser_after_commit = true;
-        }
-
-        is_bench_mode = (Rescue_Mission.Get_Run_Mode() == RESCUE_MODE_BENCH_STRAIGHT);
-        ready = battery_ready && feedback_fresh && attitude_fresh &&
-                can1_ready && can2_ready && !can_bus_off &&
-                (is_bench_mode || (servos_ready_commit && !uart_rx_perm_fault));
-        const bool can_start = ready && wheels_still && imu_quiet;
-        can_launch_commit = can_start && (is_bench_mode || uart_rx_healthy);
-
-        const uint16_t desired_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
-        const uint16_t desired_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
-
-        const Enum_Mission_State prev_state = Rescue_Mission.Get_State();
-        Struct_Mission_Inputs mission_in{};
-        mission_in.now_ms = now_ms;
-        mission_in.hardware_ready = ready;
-        mission_in.can_launch = can_launch_commit;
-        mission_in.uart_rx_healthy = is_bench_mode || uart_rx_healthy;
-        mission_in.button_pressed = button_pressed;
-        mission_in.chassis_active = (prev_state == MISSION_BENCH_STRAIGHT)
-                                        ? Straight_Drive.Is_Running()
-                                        : Chassis_Drive.Is_Active();
-        mission_in.wheels_still = wheels_still;
-        mission_in.chassis_motion_done = Chassis_Drive.Is_Motion_Done();
-        mission_in.chassis_motion_aborted = Chassis_Drive.Is_Motion_Aborted();
-        mission_in.chassis_stalled = Chassis_Drive.Is_Stalled();
-        mission_in.gate_settled = servos_ready_commit && Gate_Servo.Is_Settled() &&
-                                  (Gate_Servo.Get_Target_Us() == desired_gate_us);
-        mission_in.camera_settled = servos_ready_commit && Pitch_Servo.Is_Settled() &&
-                                    (Pitch_Servo.Get_Target_Us() == desired_pitch_us);
-        mission_in.forward_delta_m = forward_delta_m;
-        mission_in.yaw_delta_rad = yaw_delta_rad;
-        mission_in.motor_feedback_seq[0] = fb_seq[0];
-        mission_in.motor_feedback_seq[1] = fb_seq[1];
-        mission_in.motor_feedback_ms[0] = fb_ms[0];
-        mission_in.motor_feedback_ms[1] = fb_ms[1];
-        mission_in.use_motor_feedback_seq = true;
-
-        cmd = Rescue_Mission.Update(mission_in);
-        if (Rescue_Mission.Consume_Pre_Match_Rx_Fence())
-        {
-            // Fence any partial parser state and queued RX bytes from before open/FAR settled.
-            Vision_Rx_Tail = Vision_Rx_Head;
-            reset_parser_after_commit = true;
-        }
-
-        if (servos_ready_commit)
-        {
-            Gate_Servo.Set_Target_Us(cmd.gate_closed ? Gate_Closed_Us : Gate_Open_Us);
-            Pitch_Servo.Set_Target_Us(cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us);
-            Gate_Servo.Update_1ms();
-            Pitch_Servo.Update_1ms();
-        }
-
-        if (!ready)
-        {
-            Straight_Drive.Stop();
-            Chassis_Drive.Emergency_Stop();
-        }
-        else if (cmd.drive_action == DRIVE_ACTION_BENCH_STRAIGHT)
-        {
-            Chassis_Drive.Emergency_Stop();
-            if (prev_state == MISSION_PRE_MATCH && !Straight_Drive.Is_Running())
-            {
-                Straight_Drive.Start(angle, speed, heading, now_ms);
-            }
-            else if (button_pressed && Straight_Drive.Is_Running())
-            {
-                Straight_Drive.Request_Stop(now_ms);
-            }
-            torque = Straight_Drive.Update(angle, speed, heading, yaw_rate, now_ms);
-        }
-        else
-        {
-            Straight_Drive.Stop();
-            switch (cmd.drive_action)
-            {
-            case DRIVE_ACTION_VELOCITY:
-                Chassis_Drive.Set_Velocity(cmd.linear_mps, cmd.angular_rad_s, speed, now_ms);
-                break;
-            case DRIVE_ACTION_START_DISTANCE:
-                Chassis_Drive.Start_Distance(cmd.distance_m, cmd.speed_mps, angle, speed, heading,
-                                             now_ms, cmd.motion_timeout_ms);
-                break;
-            case DRIVE_ACTION_START_TURN:
-                Chassis_Drive.Start_Turn(cmd.delta_yaw_rad, cmd.angular_rad_s, speed, heading,
-                                         now_ms, cmd.motion_timeout_ms);
-                break;
-            case DRIVE_ACTION_SOFT_STOP:
-                Chassis_Drive.Request_Stop(now_ms);
-                break;
-            case DRIVE_ACTION_EMERGENCY_STOP:
-            case DRIVE_ACTION_IDLE:
-                Chassis_Drive.Emergency_Stop();
-                break;
-            case DRIVE_ACTION_KEEP:
-            default:
-                break;
-            }
-            torque = Chassis_Drive.Update(angle, speed, heading, yaw_rate, now_ms);
-        }
-
-        for (uint8_t i = 0; i < 2; ++i)
-        {
-            M2006[i].Set_Target_Torque(M2006_Direction[i] * torque[i]);
-            M2006[i].TIM_Calculate_PeriodElapsedCallback();
-        }
-
-        bool can1_bus_off_now = can1_bus_off || CAN_Consume_Bus_Off(&hfdcan1);
-        bool can2_bus_off_now = can2_bus_off || CAN_Consume_Bus_Off(&hfdcan2);
-        bool can1_submitted = false;
-        bool can2_submitted = false;
-        uint8_t can1_status = HAL_OK;
-        uint8_t can2_status = HAL_OK;
-
-        if (!can1_bus_off_now && !can2_bus_off_now)
-        {
-            if (can1_ready)
-            {
-                can1_status = CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-                can1_submitted = (can1_status == HAL_OK);
-            }
-            // Recheck BOTH buses between CAN1 and CAN2 submissions (masking CPU IRQs does not freeze FDCAN hardware).
-            can1_bus_off_now = can1_bus_off_now || CAN_Consume_Bus_Off(&hfdcan1);
-            can2_bus_off_now = can2_bus_off_now || CAN_Consume_Bus_Off(&hfdcan2);
-            if (!can1_bus_off_now && !can2_bus_off_now && can1_status == HAL_OK && can2_ready)
-            {
-                can2_status = CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-                can2_submitted = (can2_status == HAL_OK);
-            }
-        }
-        else if (can_bus_off)
-        {
-            // Already bus-off BEFORE torque calculation (torque is guaranteed 0.0f); send zero on any healthy ready bus.
-            // If Bus-Off was FIRST detected at the pre-TX recheck above, TX buffers still hold nonzero torque:
-            // skip transmitting here so the late_bus_off fault block regenerates zero-torque payloads first!
-            if (can1_ready && !can1_bus_off_now)
-            {
-                can1_status = CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-                can1_submitted = (can1_status == HAL_OK);
-            }
-            if (can2_ready && !can2_bus_off_now)
-            {
-                can2_status = CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-                can2_submitted = (can2_status == HAL_OK);
-            }
-        }
-
-        // Recheck BOTH buses immediately after submissions to catch a Bus-Off raised during the second TX request.
-        can1_bus_off_now = can1_bus_off_now || CAN_Consume_Bus_Off(&hfdcan1);
-        can2_bus_off_now = can2_bus_off_now || CAN_Consume_Bus_Off(&hfdcan2);
-        const bool late_bus_off = !can_bus_off && (can1_bus_off_now || can2_bus_off_now);
-        can1_bus_off = can1_bus_off_now;
-        can2_bus_off = can2_bus_off_now;
-        can_bus_off = can1_bus_off || can2_bus_off;
-        const bool can_tx_ok = (can1_status == HAL_OK && can2_status == HAL_OK);
-        if (!can_tx_ok || late_bus_off)
-        {
-            // CAN 发送失败或提交窗口内发生 Bus-Off：立即取消在途请求、撤销未提交发车或锁停任务，并在健康总线上补发零扭矩。
-            Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-            Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
-            Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
-            ready = false;
-            can_launch_commit = false;
-            Straight_Drive.Stop();
-            Chassis_Drive.Emergency_Stop();
-
-            const uint32_t pending_buf1 = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&hfdcan1);
-            if (pending_buf1 != 0U && HAL_FDCAN_IsTxBufferMessagePending(&hfdcan1, pending_buf1))
-            {
-                HAL_FDCAN_AbortTxRequest(&hfdcan1, pending_buf1);
-            }
-            const uint32_t pending_buf2 = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&hfdcan2);
-            if (pending_buf2 != 0U && HAL_FDCAN_IsTxBufferMessagePending(&hfdcan2, pending_buf2))
-            {
-                HAL_FDCAN_AbortTxRequest(&hfdcan2, pending_buf2);
-            }
-
-            const bool nonzero_submitted_to_healthy =
-                (torque[0] != 0.0f && can1_submitted && !can1_bus_off) ||
-                (torque[1] != 0.0f && can2_submitted && !can2_bus_off);
-            if (prev_state == MISSION_PRE_MATCH && Rescue_Mission.Get_State() != MISSION_PRE_MATCH)
-            {
-                Rescue_Mission.Abort_Failed_Launch(now_ms, nonzero_submitted_to_healthy);
-            }
-            else
-            {
-                Rescue_Mission.Fault_Stop(now_ms);
-            }
-            torque = {0.0f, 0.0f};
-            for (uint8_t i = 0; i < 2; ++i)
-            {
-                M2006[i].Set_Target_Torque(0.0f);
-                M2006[i].TIM_Calculate_PeriodElapsedCallback();
-            }
-            const bool can1_zero_ok = !can1_bus_off && Drive_Tx_Ready(hfdcan1);
-            const bool can2_zero_ok = !can2_bus_off && Drive_Tx_Ready(hfdcan2);
-            if (can1_status == HAL_OK && can1_zero_ok)
-            {
-                CAN_Transmit_Data(&hfdcan1, 0x200, CAN1_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-            }
-            if (can2_status == HAL_OK && can2_zero_ok)
-            {
-                CAN_Transmit_Data(&hfdcan2, 0x200, CAN2_0x200_Tx_Data, FDCAN_DLC_BYTES_8);
-            }
-        }
-
-        // Keep the reverse standstill gate closed until BOTH specific zero-torque CAN commands
-        // positively complete transmission (TXBTO == 1, TXBRP == 0, TXBCF == 0) AND BOTH hardware
-        // RX FIFO0 queues are completely empty, so cancelled TXs, bus-off restarts, or buffered
-        // pre-completion RX frames (even with a deferred RX IRQ) can NEVER release the standstill interlock!
-        if (!can_bus_off && can_tx_ok && can1_ready && can2_ready &&
-            torque[0] == 0.0f && torque[1] == 0.0f &&
-            Rescue_Mission.Is_Standstill_Gate_Pending_Boundary())
-        {
-            for (uint8_t i = 0; i < 2; ++i)
-            {
-                FDCAN_HandleTypeDef &can = (i == 0U) ? hfdcan1 : hfdcan2;
-                if (!Standstill_Zero_Tx_Armed[i])
-                {
-                    const uint32_t buf = HAL_FDCAN_GetLatestTxFifoQRequestBuffer(&can);
-                    if (buf != 0U)
-                    {
-                        Standstill_Zero_Tx_Buffer[i] = buf;
-                        Standstill_Zero_Tx_Armed[i] = true;
-                        Standstill_Zero_Tx_Occurred[i] = false;
-                    }
-                }
-                if (Standstill_Zero_Tx_Armed[i] && !Standstill_Zero_Tx_Occurred[i])
-                {
-                    if (CAN_Is_Tx_Buffer_Occurred(&can, Standstill_Zero_Tx_Buffer[i]))
-                    {
-                        Standstill_Zero_Tx_Occurred[i] = true;
-                    }
-                    else if (!HAL_FDCAN_IsTxBufferMessagePending(&can, Standstill_Zero_Tx_Buffer[i]))
-                    {
-                        Standstill_Zero_Tx_Armed[i] = false;
-                    }
-                }
-            }
-            if (Standstill_Zero_Tx_Armed[0] && Standstill_Zero_Tx_Occurred[0] &&
-                Standstill_Zero_Tx_Armed[1] && Standstill_Zero_Tx_Occurred[1] &&
-                CAN_Is_Rx_Fifo0_Empty(&hfdcan1) && CAN_Is_Rx_Fifo0_Empty(&hfdcan2))
-            {
-                const uint32_t post_stop_seq[2] = {M2006_Feedback_Seq[0], M2006_Feedback_Seq[1]};
-                const uint32_t post_stop_ms[2] = {M2006_Last_Feedback_Ms[0], M2006_Last_Feedback_Ms[1]};
-                Rescue_Mission.Latch_Standstill_Boundary(post_stop_seq, post_stop_ms);
-                Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-                Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
-            }
-        }
-        else if (!Rescue_Mission.Is_Standstill_Gate_Pending_Boundary())
-        {
-            Standstill_Zero_Tx_Armed[0] = Standstill_Zero_Tx_Armed[1] = false;
-            Standstill_Zero_Tx_Occurred[0] = Standstill_Zero_Tx_Occurred[1] = false;
-        }
-
-        // 发布灯光颜色与遥测快照，与本周期决策及 CAN 入队保持同一原子快照。
-        Struct_Rescue_Telemetry tel{};
-        tel.uptime_ms = now_ms;
-        tel.match_elapsed_ms = Rescue_Mission.Get_Match_Elapsed_Ms(now_ms);
-        tel.mission_state = static_cast<uint8_t>(Rescue_Mission.Get_State());
-        tel.team = Rescue_Mission.Get_Team();
-        tel.start_zone = Rescue_Mission.Get_Start_Zone();
-        tel.run_mode = Rescue_Mission.Get_Run_Mode();
-
-        const bool pub_rx_ok = uart_rx_healthy && UART_Is_Rx_Healthy(&huart1) &&
-                               !UART_Is_Rx_Fault_Latched(&huart1) &&
-                               (Vision_Rx_Overflow_Count == Last_Vision_Rx_Overflow_Count);
-        const uint16_t pub_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
-        const uint16_t pub_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
-        uint16_t status_flags = 0U;
-        if (Rescue_Mission.Is_Config_Locked()) { status_flags |= TEL_FLAG_CONFIG_LOCKED; }
-        if (battery_ready) { status_flags |= TEL_FLAG_BATTERY_OK; }
-        if (attitude_fresh) { status_flags |= TEL_FLAG_IMU_OK; }
-        if (feedback_fresh) { status_flags |= TEL_FLAG_MOTORS_OK; }
-        if (Rescue_Mission.Is_Vision_Fresh(now_ms) && pub_rx_ok) { status_flags |= TEL_FLAG_VISION_FRESH; }
-        if (Rescue_Mission.Is_First_Green_Unlocked()) { status_flags |= TEL_FLAG_FIRST_GREEN_UNLOCKED; }
-        if (Rescue_Mission.Is_Gate_Closed_Cmd()) { status_flags |= TEL_FLAG_GATE_CLOSED; }
-        if (servos_ready_commit && Gate_Servo.Is_Settled() && Gate_Servo.Get_Target_Us() == pub_gate_us)
-        {
-            status_flags |= TEL_FLAG_GATE_SETTLED;
-        }
-        if (Rescue_Mission.Is_Camera_Near_Cmd()) { status_flags |= TEL_FLAG_CAMERA_NEAR; }
-        if (servos_ready_commit && Pitch_Servo.Is_Settled() && Pitch_Servo.Get_Target_Us() == pub_pitch_us)
-        {
-            status_flags |= TEL_FLAG_CAMERA_SETTLED;
-        }
-        if (Chassis_Drive.Is_Stalled()) { status_flags |= TEL_FLAG_STALLED; }
-        if (Rescue_Mission.Is_Link_Alive(now_ms)) { status_flags |= TEL_FLAG_LINK_ALIVE; }
-        if (Rescue_Mission.Is_Carrying_Casualty()) { status_flags |= TEL_FLAG_CARRYING_CASUALTY; }
-        if (Rescue_Mission.Is_Drop_Pushing()) { status_flags |= TEL_FLAG_DROP_PUSHING; }
-        uint8_t active_settle_gen = 0U;
-        if (Rescue_Mission.Get_State() == MISSION_PRE_MATCH &&
-            !Rescue_Mission.Is_Gate_Closed_Cmd() && !Rescue_Mission.Is_Camera_Near_Cmd() &&
-            (status_flags & TEL_FLAG_GATE_SETTLED) != 0U &&
-            (status_flags & TEL_FLAG_CAMERA_SETTLED) != 0U)
-        {
-            active_settle_gen = Rescue_Mission.Get_Pre_Match_Settle_Gen();
-        }
-        else if (Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY &&
-                 Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd() &&
-                 (status_flags & TEL_FLAG_GATE_SETTLED) != 0U &&
-                 (status_flags & TEL_FLAG_CAMERA_SETTLED) != 0U)
-        {
-            active_settle_gen = Rescue_Mission.Get_Gate_Close_Settle_Gen();
-        }
-        else if (Rescue_Mission.Get_State() == MISSION_DROP_OPEN_AND_PUSH &&
-                 !Rescue_Mission.Is_Drop_Pushing() &&
-                 !Rescue_Mission.Is_Gate_Closed_Cmd() && Rescue_Mission.Is_Camera_Near_Cmd() &&
-                 (status_flags & TEL_FLAG_GATE_SETTLED) != 0U &&
-                 (status_flags & TEL_FLAG_CAMERA_SETTLED) != 0U)
-        {
-            active_settle_gen = Rescue_Mission.Get_Gate_Open_Settle_Gen();
-        }
-        status_flags |= static_cast<uint16_t>((active_settle_gen & 0x3U) << TEL_FLAG_SETTLE_GEN_SHIFT);
-        tel.status_flags = status_flags;
-
-        const bool rx_diag_pending = (Uart_Rx_Fault_Event_Seq != Uart_Rx_Fault_Reported_Seq);
-        const bool can_diag_pending = (Can_Tx_Fault_Event_Seq != Can_Tx_Fault_Reported_Seq);
-        uint16_t fault_flags = 0U;
-        if (!battery_ready) { fault_flags |= FAULT_FLAG_BATTERY; }
-        if (!feedback_fresh) { fault_flags |= FAULT_FLAG_MOTOR_TIMEOUT; }
-        if (!attitude_fresh) { fault_flags |= FAULT_FLAG_IMU_TIMEOUT; }
-        if (!can1_ready || !can2_ready || !can_tx_ok || can_bus_off || can_diag_pending)
-        {
-            fault_flags |= FAULT_FLAG_CAN_TX;
-        }
-        if (!Rescue_Mission.Is_Vision_Fresh(now_ms)) { fault_flags |= FAULT_FLAG_VISION_TIMEOUT; }
-        if (Servos_Fault_Latched) { fault_flags |= FAULT_FLAG_SERVO; }
-        if (uart_rx_perm_fault || !pub_rx_ok || rx_diag_pending) { fault_flags |= FAULT_FLAG_UART_RX; }
-        tel.fault_flags = fault_flags;
-
-        tel.battery_mv = (pack_voltage > 0.0f && std::isfinite(pack_voltage))
-                             ? static_cast<uint16_t>(std::min(65535.0f, pack_voltage * 1000.0f))
-                             : 0U;
-        tel.yaw_cdeg = Wrap_Heading_Cdeg(heading);
-        const float lin_mm_s = Chassis_Drive.Get_Linear_Speed_Mps(speed) * 1000.0f;
-        const float ang_mrad_s = Chassis_Drive.Get_Angular_Speed_Rad_S(speed) * 1000.0f;
-        tel.vx_mm_s = static_cast<int16_t>(std::clamp(std::lround(lin_mm_s), -32000L, 32000L));
-        tel.omega_mrad_s = static_cast<int16_t>(std::clamp(std::lround(ang_mrad_s), -32000L, 32000L));
-        tel.delivered_green = Rescue_Mission.Get_Delivered_Green();
-        tel.delivered_black = Rescue_Mission.Get_Delivered_Black();
-        tel.delivered_orange = Rescue_Mission.Get_Delivered_Orange();
-        tel.max_materials_per_trip = Rescue_Mission.Get_Max_Materials_Per_Trip();
-
-        const Struct_WS2812_Color led =
-            Compute_Status_LED(battery_ready, ready && (is_bench_mode || pub_rx_ok), now_ms);
-        Status_LED_Color = led;
-        Telemetry_Snapshot = tel;
-        Telemetry_Snapshot_Rx_Seq = Uart_Rx_Fault_Event_Seq;
-        Telemetry_Snapshot_Can_Seq = Can_Tx_Fault_Event_Seq;
+        Drive_Commit_Revalidate_Locked(ctx);
+        Drive_Step_Mission_And_Actuators_Locked(ctx);
+        Drive_Submit_Can_Torque_Locked(ctx);
+        Drive_Update_Standstill_Boundary_Locked(ctx);
+        Drive_Publish_Telemetry_And_Led_Locked(ctx);
         __set_PRIMASK(commit_mask);
     }
-    if (reset_parser_after_commit)
+    if (ctx.reset_parser_after_commit)
     {
         Vision_Parser.Reset();
     }
-    Drive_Notify_Buzzer(can_launch_commit, cmd.launch_rejected_cue, now_ms);
+    Drive_Notify_Buzzer(ctx.can_launch_commit, ctx.cmd.launch_rejected_cue, snap.now_ms);
 }
 
 static void Telemetry_Uart_Tx_Callback(bool completed)
