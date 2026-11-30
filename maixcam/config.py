@@ -16,6 +16,8 @@ class RescueVisionConfig:
     frame_height: int = 240
     camera_hfov_deg: float = 68.0
 
+    serial_mode: str = "auto"  # "auto" (prefer USB CDC, fallback UART1), "usb", or "uart"
+    usb_serial_device: str = ""  # Optional explicit path (e.g. "/dev/ttyACM0"); empty auto-scans /dev/ttyACM*
     uart_device: str = "/dev/ttyS1"
     uart_baud: int = 115200
     uart_tx_pin: str = "A19"
@@ -151,6 +153,8 @@ class RescueVisionConfig:
                 raise ValueError(f"{name} must be [x, y, w, h] with positive size")
             if roi[0] < 0 or roi[1] < 0 or roi[0] + roi[2] > self.frame_width or roi[1] + roi[3] > self.frame_height:
                 raise ValueError(f"{name}={roi} exceeds frame {self.frame_width}x{self.frame_height}")
+        if self.serial_mode not in ("auto", "usb", "uart"):
+            raise ValueError(f"unsupported serial_mode: {self.serial_mode!r}")
         if self.vision_backend not in ("hybrid", "yolo", "lab"):
             raise ValueError(f"unsupported vision_backend: {self.vision_backend!r}")
         if self.yolo_arch not in ("yolo11", "yolov8", "yolo5"):

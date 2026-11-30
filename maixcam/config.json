@@ -2,6 +2,8 @@
   "frame_width": 320,
   "frame_height": 224,
   "camera_hfov_deg": 68.0,
+  "serial_mode": "auto",
+  "usb_serial_device": "",
   "uart_device": "/dev/ttyS1",
   "uart_baud": 115200,
   "uart_tx_pin": "A19",

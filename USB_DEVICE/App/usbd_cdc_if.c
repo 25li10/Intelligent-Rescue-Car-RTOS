@@ -23,6 +23,7 @@
 
 /* USER CODE BEGIN INCLUDE */
 
+#include <string.h>
 #include "1_Middleware/Driver/USB/drv_usb_callback.h"
 
 /* USER CODE END INCLUDE */
@@ -98,6 +99,9 @@ uint8_t UserTxBufferHS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
 
+/* 默认 115200 8N1，响应 Linux cdc_acm 的 GET/SET_LINE_CODING 请求 */
+static uint8_t CDC_LineCoding[7] = {0x00U, 0xC2U, 0x01U, 0x00U, 0x00U, 0x00U, 0x08U};
+
 /* USER CODE END PRIVATE_VARIABLES */
 
 /**
@@ -159,6 +163,7 @@ static int8_t CDC_Init_HS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceHS, UserTxBufferHS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, UserRxBufferHS);
+  USB_LinkStateCallback(1U);
   return (USBD_OK);
   /* USER CODE END 8 */
 }
@@ -171,6 +176,7 @@ static int8_t CDC_Init_HS(void)
 static int8_t CDC_DeInit_HS(void)
 {
   /* USER CODE BEGIN 9 */
+  USB_LinkStateCallback(0U);
   return (USBD_OK);
   /* USER CODE END 9 */
 }
@@ -225,11 +231,17 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
   /* 6      | bDataBits  |   1   | Number Data bits (5, 6, 7, 8 or 16).          */
   /*******************************************************************************/
   case CDC_SET_LINE_CODING:
-
+    if (pbuf != NULL && length >= 7U)
+    {
+      memcpy(CDC_LineCoding, pbuf, 7U);
+    }
     break;
 
   case CDC_GET_LINE_CODING:
-
+    if (pbuf != NULL && length >= 7U)
+    {
+      memcpy(pbuf, CDC_LineCoding, 7U);
+    }
     break;
 
   case CDC_SET_CONTROL_LINE_STATE:
@@ -266,7 +278,7 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 11 */
-  USB_ReceiveCallback(*Len);
+  USB_ReceiveCallback(Buf, (uint16_t)(*Len));
   return (USBD_OK);
   /* USER CODE END 11 */
 }
@@ -282,12 +294,27 @@ uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len)
 {
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 12 */
+  if (Buf == NULL || Len == 0U || Len > APP_TX_DATA_SIZE)
+  {
+    return USBD_FAIL;
+  }
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED || hUsbDeviceHS.pClassData == NULL)
+  {
+    __set_PRIMASK(primask);
+    return USBD_FAIL;
+  }
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
-  if (hcdc->TxState != 0){
+  if (hcdc->TxState != 0U)
+  {
+    __set_PRIMASK(primask);
     return USBD_BUSY;
   }
-  USBD_CDC_SetTxBuffer(&hUsbDeviceHS, Buf, Len);
+  memcpy(UserTxBufferHS, Buf, Len);
+  USBD_CDC_SetTxBuffer(&hUsbDeviceHS, UserTxBufferHS, Len);
   result = USBD_CDC_TransmitPacket(&hUsbDeviceHS);
+  __set_PRIMASK(primask);
   /* USER CODE END 12 */
   return result;
 }
@@ -311,6 +338,7 @@ static int8_t CDC_TransmitCplt_HS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
   UNUSED(Buf);
   UNUSED(Len);
   UNUSED(epnum);
+  USB_TxCpltCallback();
   /* USER CODE END 14 */
   return result;
 }

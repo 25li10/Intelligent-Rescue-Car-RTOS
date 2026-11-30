@@ -120,6 +120,46 @@ uint32_t UART_Get_Rx_Epoch(UART_HandleTypeDef *h) {
     }
     return sampled;
 }
+struct Mock_Usb_State {
+    bool configured = false;
+    bool tx_busy = false;
+    bool fail_tx = false;
+    uint32_t rx_epoch = 0U;
+    uint8_t last_tx[RESCUE_PROTO_MAX_FRAME] = {};
+    uint16_t last_tx_len = 0U;
+    int tx_calls = 0;
+    void (*tx_cb)(bool) = nullptr;
+    void connect() {
+        configured = true;
+        tx_busy = false;
+        ++rx_epoch;
+    }
+    void disconnect() {
+        configured = false;
+        tx_busy = false;
+        ++rx_epoch;
+        if (tx_cb != nullptr) { tx_cb(false); }
+    }
+    void complete_tx() {
+        tx_busy = false;
+        if (tx_cb != nullptr) { tx_cb(true); }
+    }
+};
+Mock_Usb_State usb_mock;
+bool USB_Is_Rx_Healthy() { return usb_mock.configured; }
+bool USB_Is_Tx_Ready() { return usb_mock.configured && !usb_mock.tx_busy; }
+uint32_t USB_Get_Rx_Epoch() { return usb_mock.rx_epoch; }
+uint8_t USB_Transmit_Data(uint8_t *buf, uint16_t len) {
+    if (!usb_mock.configured || usb_mock.tx_busy || usb_mock.fail_tx ||
+        buf == nullptr || len == 0U || len > sizeof(usb_mock.last_tx)) {
+        return 1U;
+    }
+    std::memcpy(usb_mock.last_tx, buf, len);
+    usb_mock.last_tx_len = len;
+    usb_mock.tx_busy = true;
+    ++usb_mock.tx_calls;
+    return 0U;
+}
 struct FDCAN_HandleTypeDef {
     bool fail = false;
     bool hold_tx = false;
@@ -291,6 +331,44 @@ void Feed_Vision(uint16_t frame_seq, uint16_t flags = VIS_FLAG_TARGET_VALID) {
     }
     Feed_Vision_Raw(frame_seq, flags);
 }
+void Feed_Config_Usb(uint8_t team, uint8_t zone, uint8_t mode) {
+    uint8_t buf[RESCUE_PROTO_MAX_FRAME];
+    static uint8_t seq = 120U;
+    const size_t n = Rescue_Encode_Set_Config(seq++, {team, zone, mode, 1U}, buf, sizeof(buf));
+    Vision_Usb_RxCallback(buf, static_cast<uint16_t>(n));
+}
+void Feed_Vision_Usb(uint16_t frame_seq, uint16_t flags = VIS_FLAG_TARGET_VALID) {
+    if ((flags & VIS_FLAG_PRE_MATCH_GEN_MASK) == 0U) {
+        flags |= static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
+    }
+    uint8_t buf[RESCUE_PROTO_MAX_FRAME];
+    static uint8_t seq = 140U;
+    Struct_Vision_State vis{};
+    vis.frame_seq = frame_seq;
+    vis.camera_view = CAMERA_VIEW_FAR;
+    vis.target_type = TARGET_GREEN_MATERIAL;
+    vis.flags = flags;
+    vis.target_dist_mm = 500U;
+    vis.confidence = 90U;
+    const size_t n = Rescue_Encode_Vision_State(seq++, vis, buf, sizeof(buf));
+    Vision_Usb_RxCallback(buf, static_cast<uint16_t>(n));
+}
+Struct_Rescue_Telemetry Decode_Last_Usb_Telemetry() {
+    assert(usb_mock.last_tx_len > 0U);
+    Class_Rescue_Protocol_Parser p;
+    Struct_Rescue_Frame frame{};
+    bool got = false;
+    for (uint16_t i = 0U; i < usb_mock.last_tx_len; ++i) {
+        if (p.Feed_Byte(usb_mock.last_tx[i], frame)) {
+            got = true;
+            break;
+        }
+    }
+    assert(got && frame.msg_type == RESCUE_MSG_TELEMETRY);
+    Struct_Rescue_Telemetry tel{};
+    assert(Rescue_Decode_Telemetry(frame, tel));
+    return tel;
+}
 void Step(uint32_t t, bool pressed, bool imu = true, bool update_battery = true) {
     now_ms = t; key = pressed;
     if (update_battery) {
@@ -316,6 +394,7 @@ int main(int argc, char **argv) {
     Gate_Servo.Init_Mock(Gate_Servo_Config, false);
     Pitch_Servo.Init_Mock(Pitch_Servo_Config, false);
     huart1.tx_cb = Telemetry_Uart_Tx_Callback;
+    usb_mock.tx_cb = Telemetry_Usb_Tx_Callback;
     const bool held = argc > 1 && std::strcmp(argv[1], "held") == 0;
     const bool comp = argc > 1 && std::strcmp(argv[1], "comp") == 0;
     const bool can_fault = argc > 1 && std::strcmp(argv[1], "can_fault") == 0;
@@ -324,6 +403,104 @@ int main(int argc, char **argv) {
     const bool servo_fail = argc > 1 && std::strcmp(argv[1], "servo_fail") == 0;
     const bool reverse_abort = argc > 1 && std::strcmp(argv[1], "reverse_abort") == 0;
     const bool uart_unhealthy = argc > 1 && std::strcmp(argv[1], "uart_unhealthy") == 0;
+    const bool usb_dual = argc > 1 && std::strcmp(argv[1], "usb_dual") == 0;
+
+    if (usb_dual) {
+        // Dual-transport test: USB CDC operates seamlessly alongside USART1, floating USART1 noise
+        // does not kill active USB control, USB disconnect immediately stops wheels and latches
+        // FAULT_FLAG_UART_RX until USB telemetry TX completes, and hot-failover back to UART works.
+        uint32_t t = 0U;
+        uint16_t fseq = 1U;
+        usb_mock.connect();
+        // Simulate unplugged floating PA10 triggering UART RX errors before USB frames arrive.
+        huart1.rx_healthy = false;
+        huart1.rx_fault_latched = true;
+        Step(t += 10U, false);
+
+        // First valid USB frames lock active transport to USB and clear cold-boot UART glitch once reported.
+        Feed_Config_Usb(RESCUE_TEAM_RED, 2U, RESCUE_MODE_COMPETITION);
+        for (int i = 0; i < 200; ++i) {
+            ++t;
+            if ((i % 40) == 0) {
+                Feed_Vision_Usb(fseq++);
+            }
+            Step(t, false);
+        }
+        assert(Active_Vision_Transport == VISION_TRANSPORT_USB);
+        assert(Servos_Started && Gate_Servo.Is_Settled() && Pitch_Servo.Is_Settled());
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
+        // Boot-time UART fault stays latched until USB TX completes (UART TX alone MUST NOT clear it!).
+        assert(Telemetry_Service_Tx());
+        assert(usb_mock.tx_calls == 1);
+        huart1.complete_tx();
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) != 0U);
+        usb_mock.complete_tx();
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) == 0U);
+        assert(Decode_Last_Usb_Telemetry().team == RESCUE_TEAM_RED);
+
+        // Press start key -> launches competition over USB even while unplugged USART1 is fault-latched!
+        Step(t += 10U, true);
+        Step(t += 30U, true);
+        assert(Rescue_Mission.Get_State() == MISSION_LAUNCH_CROSS_BUMPS);
+        assert(Chassis_Drive.Is_Active());
+        Step(t += 10U, false);
+        Step(t += 30U, false);
+
+        // Mid-run USB disconnect MUST immediately invalidate vision, raise FAULT_FLAG_UART_RX, and inhibit motion!
+        usb_mock.disconnect();
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) != 0U);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
+        assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING || Chassis_Drive.Get_Mode() == CHASSIS_MODE_IDLE);
+        for (int k = 0; k < 100 && Chassis_Drive.Is_Active(); ++k) {
+            Step(++t, false);
+        }
+        Stopped();
+
+        // Reconnect USB + send fresh frames -> vision recovers cleanly, diagnostic clears after USB TX completes.
+        usb_mock.connect();
+        Step(t += 10U, false);
+        Feed_Vision_Usb(fseq++);
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
+        assert(Telemetry_Service_Tx());
+        assert((Decode_Last_Usb_Telemetry().fault_flags & FAULT_FLAG_UART_RX) != 0U);
+        usb_mock.complete_tx();
+        huart1.complete_tx();
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) == 0U);
+
+        // USB ring overflow MUST invalidate vision and reset USB parser; recovery tick re-arms ring before new frame.
+        uint8_t pad[Vision_Rx_Ring_Size + 16U] = {};
+        Vision_Usb_RxCallback(pad, sizeof(pad));
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) != 0U);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
+        Step(t += 10U, false);
+        Feed_Vision_Usb(fseq++);
+        Step(t += 10U, false);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
+
+        // Active USB (< 200 ms since last USB frame) ignores simultaneous UART frames (no ping-pong).
+        huart1.rx_fault_latched = false;
+        huart1.rx_healthy = true;
+        ++huart1.rx_epoch;
+        Step(t += 10U, false);
+        Feed_Vision(fseq++);
+        Step(t += 10U, false);
+        assert(Active_Vision_Transport == VISION_TRANSPORT_USB);
+
+        // Once USB goes silent >= 200 ms, valid UART frame seamlessly switches active transport back to UART.
+        t += 220U;
+        Feed_Vision(fseq++);
+        Step(t, false);
+        assert(Active_Vision_Transport == VISION_TRANSPORT_UART);
+        assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
+        std::puts("PASS: dual UART/USB CDC transport isolation, disconnect stop, overflow, and failover");
+        return 0;
+    }
 
     if (uart_unhealthy) {
         // Finding 6 (R5): 1 ms Drive_Control() uses non-blocking UART_Is_Rx_Healthy(),
@@ -1852,5 +2029,5 @@ cmd = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable
 if os.name == "nt":
     cmd.append("-static")
 subprocess.run(cmd, check=True)
-for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"]):
+for mode in ([], ["held"], ["comp"], ["can_fault"], ["frozen"], ["cold_boot"], ["servo_fail"], ["reverse_abort"], ["uart_unhealthy"], ["usb_dual"], ["standstill_can"], ["irq_races"], ["uart_atomic"], ["uart_overflow"], ["resync_drain"], ["gate_blind_abort"], ["can_tx_complete"], ["can_standstill_hw"], ["bench_exit_settle"], ["adc_race"], ["can_bus_off"]):
     subprocess.run([str(exe), *mode], check=True)

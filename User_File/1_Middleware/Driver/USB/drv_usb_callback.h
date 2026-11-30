@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-void USB_ReceiveCallback(uint16_t Size);
+void USB_ReceiveCallback(uint8_t *Buf, uint16_t Size);
+void USB_TxCpltCallback(void);
+void USB_LinkStateCallback(uint8_t Configured);
 
 #ifdef __cplusplus
 }

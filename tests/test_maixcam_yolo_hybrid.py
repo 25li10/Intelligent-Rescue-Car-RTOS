@@ -555,7 +555,17 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
     def test_direct_script_launch_in_arbitrary_app_dir(self) -> None:
         """MaixCAM App launcher runs `python3 /maixapp/apps/<name>/main.py` directly with no parent package."""
         src_dir = REPO_ROOT / "maixcam"
-        app_files = ("main.py", "capture_dataset.py", "config.py", "protocol.py", "ui.py", "vision.py", "yolo.py")
+        app_files = (
+            "main.py",
+            "capture_dataset.py",
+            "capture_standalone.py",
+            "config.py",
+            "protocol.py",
+            "serial_link.py",
+            "ui.py",
+            "vision.py",
+            "yolo.py",
+        )
         with tempfile.TemporaryDirectory() as tmp:
             # Intentionally omit __init__.py and use a non-'maixcam' folder name matching /maixapp/apps/test1128.
             app_dir = Path(tmp) / "test1128"
@@ -800,10 +810,136 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         cfg = RescueVisionConfig.load(cfg_path)
         cfg.validate()
         self.assertEqual((cfg.frame_width, cfg.frame_height), (320, 224))
+        self.assertEqual(cfg.serial_mode, "auto")
         self.assertEqual(cfg.vision_backend, "hybrid")
         self.assertEqual(cfg.yolo_arch, "yolo11")
         self.assertEqual(cfg.yolo_model_path, "/root/models/model_12344.mud")
         self.assertFalse(cfg.yolo_use_lab_surfaces)
+
+        bad_cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="invalid")
+        with self.assertRaises(ValueError):
+            bad_cfg.validate()
+
+    def test_dual_serial_transport_auto_usb_uart_and_reconnect(self) -> None:
+        """Auto mode prefers USB CDC, falls back to UART1, and reconnects on /dev/ttyACM* drop."""
+        from maixcam.serial_link import DualSerialTransport
+
+        class _FakePort:
+            def __init__(self, dev: str) -> None:
+                self.dev = dev
+                self.closed = False
+                self.fail_io = False
+                self.rx = b""
+                self.tx: list[bytes] = []
+
+            def read(self) -> bytes:
+                if self.fail_io:
+                    raise OSError("usb hangup")
+                out, self.rx = self.rx, b""
+                return out
+
+            def write(self, data: bytes) -> None:
+                if self.fail_io:
+                    raise OSError("usb hangup")
+                self.tx.append(bytes(data))
+
+            def close(self) -> None:
+                self.closed = True
+
+        usb_devs: list[str] = ["/dev/ttyACM0"]
+        opened_usb: list[_FakePort] = []
+        opened_uart: list[_FakePort] = []
+        pin_calls: list[tuple[str, str]] = []
+
+        def _open_usb(dev: str, _baud: int) -> _FakePort:
+            p = _FakePort(dev)
+            opened_usb.append(p)
+            return p
+
+        def _open_uart(dev: str, _baud: int) -> _FakePort:
+            p = _FakePort(dev)
+            opened_uart.append(p)
+            return p
+
+        uart_mod = SimpleNamespace(UART=_open_uart)
+        pinmap_mod = SimpleNamespace(set_pin_function=lambda pin, fn: pin_calls.append((pin, fn)))
+
+        # 1. Auto mode with USB present -> opens /dev/ttyACM0 immediately.
+        cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="auto")
+        tr = DualSerialTransport(
+            cfg,
+            uart_mod,
+            pinmap_mod,
+            usb_scanner=lambda: list(usb_devs),
+            usb_opener=_open_usb,
+            rescan_interval_s=0.5,
+            uart_idle_switch_s=0.6,
+        )
+        self.assertEqual(tr.active_kind, "USB")
+        self.assertEqual(tr.link_tag, "USB")
+        self.assertEqual(tr.active_device, "/dev/ttyACM0")
+        self.assertEqual(len(opened_uart), 0)
+        gen0 = tr.generation
+
+        # 2. USB disconnects mid-run -> closes USB fd, falls back to UART1, bumps generation.
+        usb_devs.clear()
+        opened_usb[-1].fail_io = True
+        self.assertEqual(tr.read(now_s=1.0), b"")
+        self.assertTrue(opened_usb[-1].closed)
+        self.assertEqual(tr.active_kind, "UART")
+        self.assertEqual(tr.link_tag, "UART")
+        self.assertEqual(tr.active_device, "/dev/ttyS1")
+        self.assertGreater(tr.generation, gen0)
+        self.assertEqual(pin_calls, [("A19", "UART1_TX"), ("A18", "UART1_RX")])
+
+        # 3. While UART1 actively receives valid telemetry, USB appearing does NOT yank active UART.
+        tr.mark_rx_valid(now_s=1.4)
+        usb_devs.append("/dev/ttyACM1")
+        tr.service(now_s=1.6)
+        self.assertEqual(tr.active_kind, "UART")
+
+        # 4. Once UART1 goes silent >= 0.6s, auto mode promotes back to re-enumerated /dev/ttyACM1.
+        tr.service(now_s=2.2)
+        self.assertEqual(tr.active_kind, "USB")
+        self.assertEqual(tr.active_device, "/dev/ttyACM1")
+        self.assertTrue(opened_uart[-1].closed)
+        tr.write(b"\xaa\x55", now_s=2.3)
+        self.assertEqual(opened_usb[-1].tx, [b"\xaa\x55"])
+        tr.close()
+        self.assertTrue(opened_usb[-1].closed)
+
+        # 5. Forced "usb" mode tolerates missing device without crashing and connects when plugged in.
+        usb_devs.clear()
+        cfg_usb = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="usb")
+        tr_usb = DualSerialTransport(
+            cfg_usb,
+            uart_mod,
+            pinmap_mod,
+            usb_scanner=lambda: list(usb_devs),
+            usb_opener=_open_usb,
+            rescan_interval_s=0.5,
+        )
+        self.assertEqual(tr_usb.active_kind, "NONE")
+        self.assertEqual(tr_usb.link_tag, "USB?")
+        self.assertEqual(tr_usb.read(now_s=0.2), b"")
+        usb_devs.append("/dev/ttyACM0")
+        tr_usb.service(now_s=1.0)
+        self.assertEqual(tr_usb.active_kind, "USB")
+        self.assertEqual(tr_usb.active_device, "/dev/ttyACM0")
+
+        # 6. Forced "uart" mode stays on UART1 even when /dev/ttyACM0 exists.
+        cfg_uart = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="uart")
+        tr_uart = DualSerialTransport(
+            cfg_uart,
+            uart_mod,
+            pinmap_mod,
+            usb_scanner=lambda: ["/dev/ttyACM0"],
+            usb_opener=_open_usb,
+            rescan_interval_s=0.5,
+        )
+        self.assertEqual(tr_uart.active_kind, "UART")
+        tr_uart.service(now_s=2.0)
+        self.assertEqual(tr_uart.active_kind, "UART")
 
 
 if __name__ == "__main__":

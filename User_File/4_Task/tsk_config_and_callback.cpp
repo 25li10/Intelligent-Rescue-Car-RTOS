@@ -17,6 +17,7 @@
 
 #include "1_Middleware/Driver/CAN/drv_can.h"
 #include "1_Middleware/Driver/UART/drv_uart.h"
+#include "1_Middleware/Driver/USB/drv_usb.h"
 #include "1_Middleware/Driver/WDG/drv_wdg.h"
 #include "1_Middleware/Protocol/rescue_protocol.h"
 #include "1_Middleware/System/Timestamp/sys_timestamp.h"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 /* Private macros ------------------------------------------------------------*/
 
@@ -109,28 +111,82 @@ static bool Servos_Fault_Latched = false;
 static constexpr bool Board_Enable_DC5_Rail = false;
 
 static Class_Rescue_Mission Rescue_Mission;
-static Class_Rescue_Protocol_Parser Vision_Parser;
 
-// 单生产者（USART1 DMA-Idle 中断）/ 单消费者（controlTask）无锁字节环缓冲。
+enum Enum_Vision_Transport : uint8_t
+{
+    VISION_TRANSPORT_UART = 0U,
+    VISION_TRANSPORT_USB  = 1U,
+};
+
+// 单生产者（UART DMA-Idle / USB OUT 中断）/ 单消费者（controlTask）通用视觉串口通道。
 static constexpr uint16_t Vision_Rx_Ring_Size = 256U;
-static uint8_t Vision_Rx_Ring[Vision_Rx_Ring_Size] = {};
-static volatile uint16_t Vision_Rx_Head = 0U;
-static volatile uint16_t Vision_Rx_Tail = 0U;
-static volatile uint32_t Vision_Rx_Overflow_Count = 0U;
-static uint32_t Last_Vision_Rx_Overflow_Count = 0U;
-static uint32_t Last_Uart_Rx_Epoch = 0U;
-static bool Vision_Rx_Was_Healthy = true;
+static constexpr uint32_t Vision_Transport_Switch_Idle_Ms = 200U;
+
+struct Struct_Vision_Rx_Channel
+{
+    Enum_Vision_Transport transport = VISION_TRANSPORT_UART;
+    bool was_healthy = false;
+    Class_Rescue_Protocol_Parser parser{};
+    uint8_t ring[Vision_Rx_Ring_Size] = {};
+    volatile uint16_t head = 0U;
+    volatile uint16_t tail = 0U;
+    volatile uint32_t overflow_count = 0U;
+    uint32_t last_overflow_count = 0U;
+    uint32_t last_epoch = 0U;
+
+    void Push_Rx(const uint8_t *buffer, uint16_t length)
+    {
+        if (buffer == nullptr || length == 0U)
+        {
+            return;
+        }
+        uint16_t h = head;
+        const uint16_t t = tail;
+        for (uint16_t i = 0U; i < length; ++i)
+        {
+            const uint16_t next = static_cast<uint16_t>((h + 1U) % Vision_Rx_Ring_Size);
+            if (next == t)
+            {
+                // 缓冲区满时丢弃剩余字节并累计溢出计数，由协议层重同步和超时保护兜底。
+                overflow_count = overflow_count + static_cast<uint32_t>(length - i);
+                break;
+            }
+            ring[h] = buffer[i];
+            h = next;
+        }
+        __DMB();
+        head = h;
+    }
+};
+
+struct Struct_Telemetry_Tx_Channel
+{
+    volatile bool in_flight = false;
+    volatile bool ack_rx = false;
+    volatile bool ack_can = false;
+    volatile uint32_t rx_seq = 0U;
+    volatile uint32_t can_seq = 0U;
+};
+
+static Struct_Vision_Rx_Channel Vision_Rx_Channels[2] = {
+    {VISION_TRANSPORT_UART, true},
+    {VISION_TRANSPORT_USB, false},
+};
+static Struct_Telemetry_Tx_Channel Telemetry_Tx_Channels[2] = {};
+static Enum_Vision_Transport Active_Vision_Transport = VISION_TRANSPORT_UART;
+static bool Active_Vision_Transport_Locked = false;
+static uint32_t Last_Active_Vision_Rx_Ms = 0U;
+
+// 兼容既有宿主测试符号（引用绑定至 UART 通道，无额外内存开销）。
+static volatile uint32_t &Vision_Rx_Overflow_Count = Vision_Rx_Channels[VISION_TRANSPORT_UART].overflow_count;
+static volatile bool &Telemetry_Tx_In_Flight = Telemetry_Tx_Channels[VISION_TRANSPORT_UART].in_flight;
+
 static volatile uint32_t Uart_Rx_Fault_Event_Seq = 0U;
 static volatile uint32_t Uart_Rx_Fault_Reported_Seq = 0U;
 static volatile uint32_t Telemetry_Snapshot_Rx_Seq = 0U;
 static volatile uint32_t Can_Tx_Fault_Event_Seq = 0U;
 static volatile uint32_t Can_Tx_Fault_Reported_Seq = 0U;
 static volatile uint32_t Telemetry_Snapshot_Can_Seq = 0U;
-static volatile bool Telemetry_Tx_In_Flight = false;
-static volatile bool Telemetry_Tx_Ack_Rx = false;
-static volatile bool Telemetry_Tx_Ack_Can = false;
-static volatile uint32_t Telemetry_Tx_In_Flight_Rx_Seq = 0U;
-static volatile uint32_t Telemetry_Tx_In_Flight_Can_Seq = 0U;
 static bool Standstill_Zero_Tx_Armed[2] = {};
 static uint32_t Standstill_Zero_Tx_Buffer[2] = {};
 static bool Standstill_Zero_Tx_Occurred[2] = {};
@@ -202,26 +258,12 @@ static void M2006_CAN2_RxCallback(FDCAN_RxHeaderTypeDef &header, uint8_t *)
 
 static void Vision_Uart_RxCallback(uint8_t *buffer, uint16_t length)
 {
-    if (buffer == nullptr || length == 0U)
-    {
-        return;
-    }
-    uint16_t head = Vision_Rx_Head;
-    const uint16_t tail = Vision_Rx_Tail;
-    for (uint16_t i = 0U; i < length; ++i)
-    {
-        const uint16_t next = static_cast<uint16_t>((head + 1U) % Vision_Rx_Ring_Size);
-        if (next == tail)
-        {
-            // 缓冲区满时丢弃剩余字节并累计溢出计数，由协议层重同步和超时保护兜底。
-            Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count + static_cast<uint32_t>(length - i);
-            break;
-        }
-        Vision_Rx_Ring[head] = buffer[i];
-        head = next;
-    }
-    __DMB();
-    Vision_Rx_Head = head;
+    Vision_Rx_Channels[VISION_TRANSPORT_UART].Push_Rx(buffer, length);
+}
+
+static void Vision_Usb_RxCallback(uint8_t *buffer, uint16_t length)
+{
+    Vision_Rx_Channels[VISION_TRANSPORT_USB].Push_Rx(buffer, length);
 }
 
 static bool Drive_Button_Pressed(uint32_t now_ms)
@@ -285,29 +327,54 @@ static void Drive_Notify_Buzzer(bool can_start, bool reject_cue, uint32_t now_ms
     }
 }
 
-static bool Vision_Sample_Rx_State(bool &healthy, bool &fault_latched, uint32_t &epoch, uint32_t &overflow_count)
+static uint32_t Vision_Channel_Read_Epoch(Enum_Vision_Transport transport)
+{
+    return (transport == VISION_TRANSPORT_UART) ? UART_Get_Rx_Epoch(&huart1) : USB_Get_Rx_Epoch();
+}
+
+static bool Vision_Channel_Is_Live_Ok(const Struct_Vision_Rx_Channel &ch)
+{
+    const bool hw_ok = (ch.transport == VISION_TRANSPORT_UART)
+                           ? (UART_Is_Rx_Healthy(&huart1) && !UART_Is_Rx_Fault_Latched(&huart1))
+                           : USB_Is_Rx_Healthy();
+    return hw_ok && (ch.overflow_count == ch.last_overflow_count);
+}
+
+static bool Vision_Channel_Sample_State(const Struct_Vision_Rx_Channel &ch, bool &healthy, bool &fault_latched,
+                                        uint32_t &epoch, uint32_t &overflow_count)
 {
     // Read epoch and ring-overflow counter before health/fault while caller masks IRQs so
-    // validation and commit are atomic against HAL_UART_ErrorCallback and Vision_Uart_RxCallback.
-    epoch = UART_Get_Rx_Epoch(&huart1);
-    overflow_count = Vision_Rx_Overflow_Count;
-    healthy = UART_Is_Rx_Healthy(&huart1);
-    fault_latched = UART_Is_Rx_Fault_Latched(&huart1);
+    // validation and commit are atomic against UART/USB RX & error ISRs.
+    epoch = Vision_Channel_Read_Epoch(ch.transport);
+    overflow_count = ch.overflow_count;
+    if (ch.transport == VISION_TRANSPORT_UART)
+    {
+        healthy = UART_Is_Rx_Healthy(&huart1);
+        fault_latched = UART_Is_Rx_Fault_Latched(&huart1);
+    }
+    else
+    {
+        healthy = USB_Is_Rx_Healthy();
+        fault_latched = false;
+    }
     return healthy && !fault_latched;
 }
 
-static void Vision_Record_Rx_Fault_Locked(bool was_healthy_after)
+static void Vision_Channel_Record_Fault_Locked(Struct_Vision_Rx_Channel &ch, bool was_healthy_after)
 {
-    Last_Uart_Rx_Epoch = UART_Get_Rx_Epoch(&huart1);
-    Last_Vision_Rx_Overflow_Count = Vision_Rx_Overflow_Count;
-    Vision_Rx_Tail = Vision_Rx_Head;
-    Rescue_Mission.On_Uart_Rx_Fault();
-    Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
-    Vision_Rx_Was_Healthy = was_healthy_after;
+    ch.last_epoch = Vision_Channel_Read_Epoch(ch.transport);
+    ch.last_overflow_count = ch.overflow_count;
+    ch.tail = ch.head;
+    ch.was_healthy = was_healthy_after;
+    if (ch.transport == Active_Vision_Transport)
+    {
+        Rescue_Mission.On_Uart_Rx_Fault();
+        Uart_Rx_Fault_Event_Seq = Uart_Rx_Fault_Event_Seq + 1U;
+    }
 }
 
-static bool Vision_Commit_Frame(const Struct_Rescue_Frame &frame, uint32_t now_ms,
-                                uint32_t expected_epoch, uint32_t expected_overflow)
+static bool Vision_Channel_Commit_Frame(Struct_Vision_Rx_Channel &ch, const Struct_Rescue_Frame &frame,
+                                        uint32_t now_ms, uint32_t expected_epoch, uint32_t expected_overflow)
 {
     Struct_Vision_Heartbeat hb{};
     Struct_Match_Config_Cmd cfg{};
@@ -335,7 +402,7 @@ static bool Vision_Commit_Frame(const Struct_Rescue_Frame &frame, uint32_t now_m
         return true;
     }
 
-    // Atomic validation + frame commit with UART RX/error IRQs masked.
+    // Atomic validation + frame commit with UART/USB RX/error IRQs masked.
     bool commit_ok = false;
     const uint32_t mask = __get_PRIMASK();
     __disable_irq();
@@ -343,69 +410,79 @@ static bool Vision_Commit_Frame(const Struct_Rescue_Frame &frame, uint32_t now_m
     bool rx_f = false;
     uint32_t rx_ep = 0U;
     uint32_t rx_ov = 0U;
-    if (Vision_Sample_Rx_State(rx_h, rx_f, rx_ep, rx_ov) &&
+    if (Vision_Channel_Sample_State(ch, rx_h, rx_f, rx_ep, rx_ov) &&
         rx_ep == expected_epoch && rx_ov == expected_overflow)
     {
         commit_ok = true;
-        if (frame.msg_type == RESCUE_MSG_HEARTBEAT)
+        const bool can_accept =
+            (!Active_Vision_Transport_Locked) ||
+            (ch.transport == Active_Vision_Transport) ||
+            (static_cast<uint32_t>(now_ms - Last_Active_Vision_Rx_Ms) >= Vision_Transport_Switch_Idle_Ms);
+        if (can_accept)
         {
-            Rescue_Mission.On_Heartbeat(hb, now_ms);
-        }
-        else if (frame.msg_type == RESCUE_MSG_SET_CONFIG)
-        {
-            Rescue_Mission.On_Set_Config(cfg);
-        }
-        else if (frame.msg_type == RESCUE_MSG_VISION_STATE)
-        {
-            Rescue_Mission.On_Vision_State(vis, now_ms);
-        }
-        else if (frame.msg_type == RESCUE_MSG_BENCH_ACTUATOR)
-        {
-            Rescue_Mission.On_Bench_Actuator(cmd);
+            Active_Vision_Transport = ch.transport;
+            Active_Vision_Transport_Locked = true;
+            Last_Active_Vision_Rx_Ms = now_ms;
+            if (frame.msg_type == RESCUE_MSG_HEARTBEAT)
+            {
+                Rescue_Mission.On_Heartbeat(hb, now_ms);
+            }
+            else if (frame.msg_type == RESCUE_MSG_SET_CONFIG)
+            {
+                Rescue_Mission.On_Set_Config(cfg);
+            }
+            else if (frame.msg_type == RESCUE_MSG_VISION_STATE)
+            {
+                Rescue_Mission.On_Vision_State(vis, now_ms);
+            }
+            else if (frame.msg_type == RESCUE_MSG_BENCH_ACTUATOR)
+            {
+                Rescue_Mission.On_Bench_Actuator(cmd);
+            }
         }
     }
     else
     {
-        Vision_Record_Rx_Fault_Locked(false);
+        Vision_Channel_Record_Fault_Locked(ch, false);
     }
     __set_PRIMASK(mask);
     if (!commit_ok)
     {
-        Vision_Parser.Reset();
+        ch.parser.Reset();
         return false;
     }
     return true;
 }
 
-static bool Vision_Drain_Rx(uint32_t now_ms, uint32_t expected_epoch, uint32_t expected_overflow)
+static bool Vision_Channel_Drain_Rx(Struct_Vision_Rx_Channel &ch, uint32_t now_ms,
+                                    uint32_t expected_epoch, uint32_t expected_overflow)
 {
-    uint16_t tail = Vision_Rx_Tail;
-    const uint16_t head = Vision_Rx_Head;
+    uint16_t tail = ch.tail;
+    const uint16_t head = ch.head;
     __DMB();
     Struct_Rescue_Frame frame;
-    // Drain any complete frame already buffered inside the parser before consuming new UART bytes.
-    while (Vision_Parser.Poll_Buffered_Frame(frame))
+    while (ch.parser.Poll_Buffered_Frame(frame))
     {
-        if (!Vision_Commit_Frame(frame, now_ms, expected_epoch, expected_overflow))
+        if (!Vision_Channel_Commit_Frame(ch, frame, now_ms, expected_epoch, expected_overflow))
         {
             return false;
         }
     }
     while (tail != head)
     {
-        const uint8_t byte = Vision_Rx_Ring[tail];
+        const uint8_t byte = ch.ring[tail];
         tail = static_cast<uint16_t>((tail + 1U) % Vision_Rx_Ring_Size);
-        if (!Vision_Parser.Feed_Byte(byte, frame))
+        if (!ch.parser.Feed_Byte(byte, frame))
         {
             continue;
         }
         do
         {
-            if (!Vision_Commit_Frame(frame, now_ms, expected_epoch, expected_overflow))
+            if (!Vision_Channel_Commit_Frame(ch, frame, now_ms, expected_epoch, expected_overflow))
             {
                 return false;
             }
-        } while (Vision_Parser.Poll_Buffered_Frame(frame));
+        } while (ch.parser.Poll_Buffered_Frame(frame));
     }
     bool tail_ok = false;
     const uint32_t mask = __get_PRIMASK();
@@ -414,20 +491,20 @@ static bool Vision_Drain_Rx(uint32_t now_ms, uint32_t expected_epoch, uint32_t e
     bool rx_f = false;
     uint32_t rx_ep = 0U;
     uint32_t rx_ov = 0U;
-    if (Vision_Sample_Rx_State(rx_h, rx_f, rx_ep, rx_ov) &&
+    if (Vision_Channel_Sample_State(ch, rx_h, rx_f, rx_ep, rx_ov) &&
         rx_ep == expected_epoch && rx_ov == expected_overflow)
     {
-        Vision_Rx_Tail = tail;
+        ch.tail = tail;
         tail_ok = true;
     }
     else
     {
-        Vision_Record_Rx_Fault_Locked(false);
+        Vision_Channel_Record_Fault_Locked(ch, false);
     }
     __set_PRIMASK(mask);
     if (!tail_ok)
     {
-        Vision_Parser.Reset();
+        ch.parser.Reset();
         return false;
     }
     return true;
@@ -517,6 +594,8 @@ struct Struct_Drive_Commit_Context
     bool ready = false;
     bool can_launch_commit = false;
     bool reset_parser_after_commit = false;
+    bool reset_all_parsers_after_commit = false;
+    Enum_Vision_Transport reset_parser_transport = VISION_TRANSPORT_UART;
     Enum_Mission_State prev_state = MISSION_PRE_MATCH;
     Struct_Mission_Output cmd{};
     std::array<float, 2> torque = {};
@@ -604,34 +683,38 @@ static void Drive_Sample_Sensors(Struct_Drive_Sensor_Snapshot &snap)
     }
 }
 
-static void Drive_Service_Vision_Rx(uint32_t now_ms, bool &uart_rx_healthy, bool &uart_rx_perm_fault)
+static void Vision_Channel_Service(Struct_Vision_Rx_Channel &ch, uint32_t now_ms,
+                                   bool &ch_healthy, bool &ch_perm_fault)
 {
-    // 1 ms 控制任务仅做非阻塞 RX 健康与纪元检查，绝不阻塞调用 HAL DMA 中止/重初始化；
-    // 瞬态 RX 恢复或环缓冲溢出仅失效视觉并抑制运动，留待新帧安全重评估，同时保留诊断位直至 50 ms 遥测发出；
-    // 仅永久 DMA 故障锁存（uart_rx_perm_fault）才触发硬故障锁停。
-    uart_rx_healthy = false;
-    uart_rx_perm_fault = false;
-    uint32_t uart_rx_epoch = 0U;
-    uint32_t uart_rx_overflow = 0U;
+    ch_healthy = false;
+    ch_perm_fault = false;
+    uint32_t rx_epoch = 0U;
+    uint32_t rx_overflow = 0U;
     bool need_drain = false;
     bool need_parser_reset = false;
     {
         const uint32_t rx_mask = __get_PRIMASK();
         __disable_irq();
-        Vision_Sample_Rx_State(uart_rx_healthy, uart_rx_perm_fault, uart_rx_epoch, uart_rx_overflow);
-        const bool overflow_occurred = (uart_rx_overflow != Last_Vision_Rx_Overflow_Count);
-        if (!uart_rx_healthy || uart_rx_perm_fault || uart_rx_epoch != Last_Uart_Rx_Epoch || overflow_occurred)
+        Vision_Channel_Sample_State(ch, ch_healthy, ch_perm_fault, rx_epoch, rx_overflow);
+        const bool overflow_occurred = (rx_overflow != ch.last_overflow_count);
+        if (!ch_healthy || ch_perm_fault || rx_epoch != ch.last_epoch || overflow_occurred)
         {
-            Vision_Record_Rx_Fault_Locked(uart_rx_healthy && !uart_rx_perm_fault && !overflow_occurred);
-            uart_rx_healthy = false;
-            need_parser_reset = true;
+            const bool had_activity =
+                (ch.transport == Active_Vision_Transport) || ch.was_healthy ||
+                (rx_epoch != ch.last_epoch) || overflow_occurred || (ch.tail != ch.head);
+            if (had_activity)
+            {
+                Vision_Channel_Record_Fault_Locked(ch, ch_healthy && !ch_perm_fault && !overflow_occurred);
+                need_parser_reset = true;
+            }
+            ch_healthy = false;
         }
         else
         {
-            if (!Vision_Rx_Was_Healthy)
+            if (!ch.was_healthy)
             {
-                Vision_Rx_Tail = Vision_Rx_Head;
-                Vision_Rx_Was_Healthy = true;
+                ch.tail = ch.head;
+                ch.was_healthy = true;
                 need_parser_reset = true;
             }
             need_drain = true;
@@ -640,13 +723,25 @@ static void Drive_Service_Vision_Rx(uint32_t now_ms, bool &uart_rx_healthy, bool
     }
     if (need_parser_reset)
     {
-        Vision_Parser.Reset();
+        ch.parser.Reset();
     }
-    if (need_drain && !Vision_Drain_Rx(now_ms, uart_rx_epoch, uart_rx_overflow))
+    if (need_drain && !Vision_Channel_Drain_Rx(ch, now_ms, rx_epoch, rx_overflow))
     {
-        uart_rx_healthy = false;
-        uart_rx_perm_fault = UART_Is_Rx_Fault_Latched(&huart1);
+        ch_healthy = false;
+        ch_perm_fault = (ch.transport == VISION_TRANSPORT_UART) && UART_Is_Rx_Fault_Latched(&huart1);
     }
+}
+
+static void Drive_Service_Vision_Rx(uint32_t now_ms, bool &rx_healthy, bool &rx_perm_fault)
+{
+    // 1 ms 控制任务仅做非阻塞 RX 健康与纪元检查，绝不阻塞调用 HAL DMA 中止/重初始化；
+    // USART1 与 USB CDC 共用同一套通道逻辑但独立缓冲与解析，避免未接线口干扰当前活跃视觉链路。
+    bool ch_healthy[2] = {};
+    bool ch_perm_fault[2] = {};
+    Vision_Channel_Service(Vision_Rx_Channels[VISION_TRANSPORT_UART], now_ms, ch_healthy[0], ch_perm_fault[0]);
+    Vision_Channel_Service(Vision_Rx_Channels[VISION_TRANSPORT_USB],  now_ms, ch_healthy[1], ch_perm_fault[1]);
+    rx_healthy = ch_healthy[Active_Vision_Transport];
+    rx_perm_fault = ch_perm_fault[Active_Vision_Transport];
 }
 
 static void Drive_Service_Servo_Startup(bool battery_ready, bool battery_fault)
@@ -744,18 +839,20 @@ static void Drive_Commit_Revalidate_Locked(Struct_Drive_Commit_Context &ctx)
         Can_Tx_Fault_Event_Seq = Can_Tx_Fault_Event_Seq + 1U;
     }
 
+    Struct_Vision_Rx_Channel &active_ch = Vision_Rx_Channels[Active_Vision_Transport];
     bool rx_ok_now = false;
     bool rx_perm_fault_now = false;
     uint32_t rx_epoch_now = 0U;
     uint32_t rx_overflow_now = 0U;
-    Vision_Sample_Rx_State(rx_ok_now, rx_perm_fault_now, rx_epoch_now, rx_overflow_now);
-    const bool rx_overflow_changed = (rx_overflow_now != Last_Vision_Rx_Overflow_Count);
-    if (!rx_ok_now || rx_perm_fault_now || rx_epoch_now != Last_Uart_Rx_Epoch || rx_overflow_changed)
+    Vision_Channel_Sample_State(active_ch, rx_ok_now, rx_perm_fault_now, rx_epoch_now, rx_overflow_now);
+    const bool rx_overflow_changed = (rx_overflow_now != active_ch.last_overflow_count);
+    if (!rx_ok_now || rx_perm_fault_now || rx_epoch_now != active_ch.last_epoch || rx_overflow_changed)
     {
-        Vision_Record_Rx_Fault_Locked(rx_ok_now && !rx_perm_fault_now && !rx_overflow_changed);
+        Vision_Channel_Record_Fault_Locked(active_ch, rx_ok_now && !rx_perm_fault_now && !rx_overflow_changed);
         ctx.uart_rx_healthy = false;
         ctx.uart_rx_perm_fault = ctx.uart_rx_perm_fault || rx_perm_fault_now;
         ctx.reset_parser_after_commit = true;
+        ctx.reset_parser_transport = active_ch.transport;
     }
 
     ctx.is_bench_mode = (Rescue_Mission.Get_Run_Mode() == RESCUE_MODE_BENCH_STRAIGHT);
@@ -860,9 +957,12 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
     ctx.cmd = Rescue_Mission.Update(mission_in);
     if (Rescue_Mission.Consume_Pre_Match_Rx_Fence())
     {
-        // Fence any partial parser state and queued RX bytes from before open/FAR settled.
-        Vision_Rx_Tail = Vision_Rx_Head;
-        ctx.reset_parser_after_commit = true;
+        // Fence any partial parser state and queued RX bytes from before open/FAR settled on both channels.
+        for (auto &ch : Vision_Rx_Channels)
+        {
+            ch.tail = ch.head;
+        }
+        ctx.reset_all_parsers_after_commit = true;
     }
 
     if (ctx.servos_ready_commit)
@@ -1061,9 +1161,7 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
     tel.start_zone = Rescue_Mission.Get_Start_Zone();
     tel.run_mode = Rescue_Mission.Get_Run_Mode();
 
-    const bool pub_rx_ok = ctx.uart_rx_healthy && UART_Is_Rx_Healthy(&huart1) &&
-                           !UART_Is_Rx_Fault_Latched(&huart1) &&
-                           (Vision_Rx_Overflow_Count == Last_Vision_Rx_Overflow_Count);
+    const bool pub_rx_ok = ctx.uart_rx_healthy && Vision_Channel_Is_Live_Ok(Vision_Rx_Channels[Active_Vision_Transport]);
     const uint16_t pub_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
     const uint16_t pub_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
     uint16_t status_flags = 0U;
@@ -1162,81 +1260,134 @@ static void Drive_Control()
         Drive_Publish_Telemetry_And_Led_Locked(ctx);
         __set_PRIMASK(commit_mask);
     }
-    if (ctx.reset_parser_after_commit)
+    if (ctx.reset_all_parsers_after_commit)
     {
-        Vision_Parser.Reset();
+        for (auto &ch : Vision_Rx_Channels)
+        {
+            ch.parser.Reset();
+        }
+    }
+    else if (ctx.reset_parser_after_commit)
+    {
+        Vision_Rx_Channels[ctx.reset_parser_transport].parser.Reset();
     }
     Drive_Notify_Buzzer(ctx.can_launch_commit, ctx.cmd.launch_rejected_cue, snap.now_ms);
 }
 
-static void Telemetry_Uart_Tx_Callback(bool completed)
+static void Telemetry_Channel_Complete_Tx(Struct_Telemetry_Tx_Channel &ch, bool completed)
 {
     const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
-    if (Telemetry_Tx_In_Flight)
+    if (ch.in_flight)
     {
         if (completed)
         {
-            if (Telemetry_Tx_Ack_Rx)
-            {
-                Uart_Rx_Fault_Reported_Seq = Telemetry_Tx_In_Flight_Rx_Seq;
-            }
-            if (Telemetry_Tx_Ack_Can)
-            {
-                Can_Tx_Fault_Reported_Seq = Telemetry_Tx_In_Flight_Can_Seq;
-            }
+            if (ch.ack_rx) { Uart_Rx_Fault_Reported_Seq = ch.rx_seq; }
+            if (ch.ack_can) { Can_Tx_Fault_Reported_Seq = ch.can_seq; }
         }
-        Telemetry_Tx_In_Flight = false;
-        Telemetry_Tx_Ack_Rx = false;
-        Telemetry_Tx_Ack_Can = false;
+        ch.in_flight = false;
+        ch.ack_rx = false;
+        ch.ack_can = false;
     }
     __set_PRIMASK(irq_state);
 }
 
+static void Telemetry_Uart_Tx_Callback(bool completed)
+{
+    Telemetry_Channel_Complete_Tx(Telemetry_Tx_Channels[VISION_TRANSPORT_UART], completed);
+}
+
+static void Telemetry_Usb_Tx_Callback(bool completed)
+{
+    Telemetry_Channel_Complete_Tx(Telemetry_Tx_Channels[VISION_TRANSPORT_USB], completed);
+}
+
+static bool Telemetry_Channel_Is_Ready(Enum_Vision_Transport transport)
+{
+    return (transport == VISION_TRANSPORT_UART) ? (huart1.gState == HAL_UART_STATE_READY) : USB_Is_Tx_Ready();
+}
+
+static bool Telemetry_Channel_Try_Send(Enum_Vision_Transport transport, uint8_t *frame_buf, uint16_t len,
+                                       bool ack_rx, bool ack_can, uint32_t rx_seq, uint32_t can_seq)
+{
+    Struct_Telemetry_Tx_Channel &ch = Telemetry_Tx_Channels[transport];
+    bool sent = false;
+    const uint32_t arm_mask = __get_PRIMASK();
+    __disable_irq();
+    if (Telemetry_Channel_Is_Ready(transport))
+    {
+        ch.in_flight = true;
+        ch.ack_rx = ack_rx;
+        ch.ack_can = ack_can;
+        ch.rx_seq = rx_seq;
+        ch.can_seq = can_seq;
+        uint8_t status = 1U;
+        if (transport == VISION_TRANSPORT_UART)
+        {
+            std::memcpy(Telemetry_Tx_Buffer, frame_buf, len);
+            status = UART_Transmit_Data(&huart1, Telemetry_Tx_Buffer, len);
+        }
+        else
+        {
+            status = USB_Transmit_Data(frame_buf, len);
+        }
+        sent = (status == 0U);
+        if (!sent)
+        {
+            ch.in_flight = false;
+            ch.ack_rx = false;
+            ch.ack_can = false;
+        }
+    }
+    __set_PRIMASK(arm_mask);
+    return sent;
+}
+
 static bool Telemetry_Service_Tx()
 {
-    if (huart1.gState != HAL_UART_STATE_READY)
+    if (!Telemetry_Channel_Is_Ready(VISION_TRANSPORT_UART) &&
+        !Telemetry_Channel_Is_Ready(VISION_TRANSPORT_USB))
     {
         return false;
     }
+
     const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
-    // 若先前在途 DMA 未走完成回调便回到 READY（例如中途错误或被中止），丢弃未完成记录且不确认诊断。
-    Telemetry_Tx_In_Flight = false;
-    Telemetry_Tx_Ack_Rx = false;
-    Telemetry_Tx_Ack_Can = false;
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        if (Telemetry_Channel_Is_Ready(static_cast<Enum_Vision_Transport>(i)))
+        {
+            Telemetry_Tx_Channels[i].in_flight = false;
+            Telemetry_Tx_Channels[i].ack_rx = false;
+            Telemetry_Tx_Channels[i].ack_can = false;
+        }
+    }
     const Struct_Rescue_Telemetry tel = Telemetry_Snapshot;
     const uint32_t rx_seq_seen = Telemetry_Snapshot_Rx_Seq;
     const uint32_t can_seq_seen = Telemetry_Snapshot_Can_Seq;
+    const Enum_Vision_Transport active_transport = Active_Vision_Transport;
     __set_PRIMASK(irq_state);
 
-    const size_t len = Rescue_Encode_Telemetry(
-        Telemetry_Tx_Seq++, tel, Telemetry_Tx_Buffer, sizeof(Telemetry_Tx_Buffer));
+    uint8_t frame_buf[RESCUE_PROTO_MAX_FRAME] = {};
+    const size_t len = Rescue_Encode_Telemetry(Telemetry_Tx_Seq++, tel, frame_buf, sizeof(frame_buf));
     if (len == 0U)
     {
         return false;
     }
-    const uint32_t arm_mask = __get_PRIMASK();
-    __disable_irq();
-    if (huart1.gState != HAL_UART_STATE_READY)
-    {
-        __set_PRIMASK(arm_mask);
-        return false;
-    }
-    Telemetry_Tx_In_Flight = true;
-    Telemetry_Tx_Ack_Rx = ((tel.fault_flags & FAULT_FLAG_UART_RX) != 0U);
-    Telemetry_Tx_Ack_Can = ((tel.fault_flags & FAULT_FLAG_CAN_TX) != 0U);
-    Telemetry_Tx_In_Flight_Rx_Seq = rx_seq_seen;
-    Telemetry_Tx_In_Flight_Can_Seq = can_seq_seen;
-    const uint8_t tx_status = UART_Transmit_Data(&huart1, Telemetry_Tx_Buffer, static_cast<uint16_t>(len));
-    if (tx_status != HAL_OK)
-    {
-        Telemetry_Tx_In_Flight = false;
-        Telemetry_Tx_Ack_Rx = false;
-        Telemetry_Tx_Ack_Can = false;
-    }
-    __set_PRIMASK(arm_mask);
-    return (tx_status == HAL_OK);
+
+    const bool has_rx_fault = ((tel.fault_flags & FAULT_FLAG_UART_RX) != 0U);
+    const bool has_can_fault = ((tel.fault_flags & FAULT_FLAG_CAN_TX) != 0U);
+    const bool uart_sent = Telemetry_Channel_Try_Send(
+        VISION_TRANSPORT_UART, frame_buf, static_cast<uint16_t>(len),
+        (active_transport == VISION_TRANSPORT_UART) && has_rx_fault,
+        (active_transport == VISION_TRANSPORT_UART) && has_can_fault,
+        rx_seq_seen, can_seq_seen);
+    const bool usb_sent = Telemetry_Channel_Try_Send(
+        VISION_TRANSPORT_USB, frame_buf, static_cast<uint16_t>(len),
+        (active_transport == VISION_TRANSPORT_USB) && has_rx_fault,
+        (active_transport == VISION_TRANSPORT_USB) && has_can_fault,
+        rx_seq_seen, can_seq_seen);
+    return uart_sent || usb_sent;
 }
 
 static void Wait_For_Next_Period(uint32_t &wake_tick, uint32_t period)
@@ -1260,9 +1411,11 @@ void Task_Init()
     CAN_Init(&hfdcan1, M2006_CAN1_RxCallback);
     CAN_Init(&hfdcan2, M2006_CAN2_RxCallback);
 
-    // MaixCAM UART1 双向通信（115200 8N1，仅信号与共地，不跨接供电）。
+    // MaixCAM UART1 与 USB CDC 双通道并存通信（共用通道逻辑、独立缓冲解析，插哪路用哪路；UART1 不跨接供电）。
     UART_Init(&huart1, Vision_Uart_RxCallback);
     UART_Set_Tx_Callback(&huart1, Telemetry_Uart_Tx_Callback);
+    USB_Init(Vision_Usb_RxCallback);
+    USB_Set_Tx_Callback(Telemetry_Usb_Tx_Callback);
 
     // 50 Hz 三线 PWM 舵机初始化（预装 50 Hz 周期与安全脉宽，但保持停波直到电池电压采样校验通过）。
     Servos_Started = false;

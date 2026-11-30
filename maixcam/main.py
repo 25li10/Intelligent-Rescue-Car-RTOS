@@ -51,6 +51,7 @@ from .protocol import (
     encode_set_config,
     encode_vision_state,
 )
+from .serial_link import DualSerialTransport, open_serial_link
 from .ui import TouchUIController, render_touch_overlay
 from .vision import RescueVisionProcessor, SpatialMotionEstimator, extract_blobs_from_maix_image
 from .yolo import HybridVisionExtractor, build_hybrid_extractor
@@ -130,9 +131,12 @@ def run_maixcam(config_path: Path | None = None) -> None:
             flush=True,
         )
 
-    pinmap.set_pin_function(cfg.uart_tx_pin, "UART1_TX")
-    pinmap.set_pin_function(cfg.uart_rx_pin, "UART1_RX")
-    serial = uart.UART(cfg.uart_device, cfg.uart_baud)
+    serial = open_serial_link(cfg, uart, pinmap)
+    serial_gen = serial.generation
+    print(
+        f"[maixcam] serial mode={cfg.serial_mode} active={serial.link_tag} dev={serial.active_device or 'none'}",
+        flush=True,
+    )
 
     cam = _open_camera(camera, cfg, extractor)
     drain_depth = _effective_drain_frames(cam, extractor)
@@ -229,13 +233,22 @@ def run_maixcam(config_path: Path | None = None) -> None:
         now_s = time.monotonic()
         uptime_ms = int((now_s - start_s) * 1000.0)
 
-        # 1. Read incoming telemetry frames from DM-MC02, observing every frame in burst order
+        # 1. Service USB/UART link and read incoming telemetry frames from DM-MC02 in burst order
         #    so a transient settle/pitch/gate transition within one serial.read() always re-arms drain.
-        raw = serial.read()
+        serial.service(now_s)
+        raw = serial.read(now_s)
+        if serial.generation != serial_gen:
+            serial_gen = serial.generation
+            parser.reset()
+            print(
+                f"[maixcam] serial switched active={serial.link_tag} dev={serial.active_device or 'none'}",
+                flush=True,
+            )
         if raw:
             for frame in parser.feed(raw):
                 tel = decode_telemetry(frame)
                 if tel is not None:
+                    serial.mark_rx_valid(now_s)
                     telemetry = tel
                     _observe_telemetry(tel)
 
@@ -385,30 +398,32 @@ def run_maixcam(config_path: Path | None = None) -> None:
         if now_s - last_hb_s >= 0.20:
             last_hb_s = now_s
             ui_state = 1 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0
-            serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)))
+            serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)), now_s)
             tx_seq = (tx_seq + 1) & 0xFF
 
         if not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
             if ui.config_dirty or (now_s - last_cfg_s >= 0.25):
                 last_cfg_s = now_s
                 ui.config_dirty = False
-                serial.write(encode_set_config(tx_seq, ui.config))
+                serial.write(encode_set_config(tx_seq, ui.config), now_s)
                 tx_seq = (tx_seq + 1) & 0xFF
             bench_cmd = ui.pop_bench_cmd()
             if bench_cmd is not None:
-                serial.write(encode_bench_actuator(tx_seq, bench_cmd))
+                serial.write(encode_bench_actuator(tx_seq, bench_cmd), now_s)
                 tx_seq = (tx_seq + 1) & 0xFF
 
         if now_s - last_vis_s >= 0.05:
             last_vis_s = now_s
-            serial.write(encode_vision_state(tx_seq, vision_state))
+            serial.write(encode_vision_state(tx_seq, vision_state), now_s)
             tx_seq = (tx_seq + 1) & 0xFF
 
         # 5. Render camera feed + detections + calibrated ROIs + touchscreen UI.
         disp_img = aligned_img.resize(disp.width(), disp.height())
-        backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps"
+        backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps {serial.link_tag}"
         render_touch_overlay(disp_img, ui, telemetry, blobs=blobs, cfg=cfg, backend_tag=backend_tag)
         disp.show(disp_img)
+
+    serial.close()
 
 
 if __name__ == "__main__":
