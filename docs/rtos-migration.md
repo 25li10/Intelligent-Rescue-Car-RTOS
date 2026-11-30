@@ -1,5 +1,7 @@
 # RTOS 迁移
 
+> 本文档为 FreeRTOS 迁移阶段的基线工程记录；完整双舵机、MaixCAM 视觉协议与比赛状态机架构见 [rescue-architecture.md](rescue-architecture.md)。
+
 `dm02_test.ioc` 使用 STM32CubeMX 6.15.0、STM32Cube FW_H7 1.12.1，启用
 CMSIS-RTOS2 / FreeRTOS 10.3.1，保留原 CMake 固件目标。
 

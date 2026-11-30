@@ -33,7 +33,7 @@
 | 右侧倒 L 杆舵机 | `PE9`（`SERVO_1__PWM`） | `TIM1_CH1`，`PSC=240-1`，运行时重设 `ARR=20000-1`（`50 Hz`，`1 tick = 1 us`）并开启 `OC1PE` | 软限位 `[900, 2100] us`，需台架实测标定 `OPEN/CLOSED` 脉宽 |
 | MaixCAM 俯仰舵机 | `PA0`（`SERVO_3__PWM`） | `TIM2_CH1`，`PSC=240-1`，运行时重设 `ARR=20000-1`（`50 Hz`，`1 tick = 1 us`）并开启 `OC1PE` | 软限位 `[900, 2100] us`，需台架实测标定 `FAR/NEAR` 脉宽 |
 | 备用舵机通道 | `PE13`（`TIM1_CH3`）、`PA2`（`TIM2_CH3`） | 保留未启用 | 本方案不使用 |
-| MaixCAM 串口通信 | `PA9 (TX)` / `PA10 (RX)` | `USART1`，`115200 8N1`，DMA1 Stream5 RX（Idle/TC 双缓冲，禁用 HT 避免半传输错换缓冲）/ Stream6 TX | 对接 MaixCAM `UART1`（`A19 TX -> PA10 RX`，`A18 RX <- PA9 TX`，仅接 TX/RX/GND） |
+| MaixCAM 双串口通信 | `PA9 (TX)` / `PA10 (RX)`（`USART1`）与 `PA11/PA12`（`USB-C CDC`）并存 | `USART1`（`115200 8N1`，DMA1 Stream5/6）与 `USB_OTG_HS`（Full-Speed CDC）独立环缓冲与独立协议解析器 | 二选一接入：USB-C 直连（MaixCAM Host `/dev/ttyACM*`）或 `UART1`（`A19->PA10, A18<-PA9, GND`）；两者均同步输出 20 Hz 遥测 |
 | 实体一键启动键 | `PA15`（`KEY__INPUT`） | 低有效，25 ms 消抖，上电按住须先松开 | `PRE_MATCH` 启动比赛；运行中按下执行安全减速停车 |
 | 状态回显灯 | `PA7`（`WS2812` / `SPI6`） | 10 ms 刷新（`statusTask` 独占） | 欠压/故障恒红优先；未选边显示电量红绿渐变；选定红/蓝方后回显队色 |
 | 蜂鸣器 | `PB15`（`TIM12_CH2`） | 就绪短鸣提示 | 电量/IMU/电机/CAN 全就绪时短鸣一次 |
@@ -47,12 +47,14 @@
 
 | 任务 | 优先级 / 周期 | 职责 |
 | --- | --- | --- |
-| `controlTask` | `High` / `1 ms` | ADC 超时与供电联锁、非阻塞查询 `USART1` RX 健康与恢复纪元（异常或跨周期恢复时清空旧环缓冲/复位协议解析器/失效故障前缓存视觉并立即抑制运动）、消费 `USART1` 无锁字节环缓冲并解析帧、按键消抖、任务状态机与底盘差速/定距/定角/堵转控制（倒车停机联锁要求左右双电机在停机请求后各自回报新 CAN 静止样本才释放）、电池校验通过后启动双舵机并执行 1 ms 缓动插补、双路 CAN 发送、遥测快照发布、喂 IWDG |
+| `controlTask` | `High` / `1 ms` | ADC 超时与供电联锁、非阻塞查询 `USART1` 与 `USB CDC` 双通道 RX 健康/纪元/溢出（异常或跨周期恢复时清空对应旧环缓冲/复位解析器，活跃通道故障立即失效缓存视觉并抑制运动；支持活跃链路静默 `200 ms` 后平滑热切）、消费无锁环缓冲并解析协议帧、按键消抖、任务状态机与底盘差速/定距/定角/堵转控制（倒车停机联锁要求左右双路零扭矩 CAN 帧确认发完 `TXBTO` 且硬件 `RX FIFO0` 为空后，双电机各自回报新静止样本才释放）、电池校验通过后启动双舵机并执行 1 ms 缓动插补、双路 CAN 发送、遥测快照发布、喂 IWDG |
 | `imuTask` | `AboveNormal` / `1 ms` | `BMI088` 静止校准、SPI2 采样、EKF 姿态与相对航向发布 |
-| `statusTask` | `Normal` / `10 ms` | 初始化 USB CDC、10 ms 刷新 WS2812 灯光、执行 `USART1` RX DMA 阻塞恢复（含 `HAL_DMA_STATE_ERROR` 显式 DeInit/Init 与上限锁存）、每 50 ms（`20 Hz`）在 `huart1` DMA 空闲时发送遥测帧（静态缓冲区） |
-| 硬件中断 | 抢占优先级 `5` | CAN 接收解码、ADC DMA 半缓冲处理、`USART1` DMA-to-Idle 接收并将字节快速压入无锁环缓冲、TIM5 时间戳溢出 |
+| `statusTask` | `Normal` / `10 ms` | 初始化 USB CDC、10 ms 刷新 WS2812 灯光、执行 `USART1` RX DMA 阻塞恢复（含 `HAL_DMA_STATE_ERROR` 显式 DeInit/Init 与上限锁存）、每 50 ms（`20 Hz`）同时尝试通过 `USART1` 与 `USB CDC` 发送同一遥测帧（各自就绪才发，活跃链路确认瞬态诊断已发） |
+| 硬件中断 | 抢占优先级 `5` | CAN 接收解码与 Bus-Off 锁存、ADC DMA 半缓冲处理、`USART1` DMA-to-Idle 与 `USB_OTG_HS` CDC OUT 中断快速压入各自无锁环缓冲、TIM5 时间戳溢出 |
 
 ## 4. MaixCAM ↔ STM32 二进制串口协议 v1
+
+> 完整字节布局、`VIS_FLAG_*` / `TEL_FLAG_*` / `FAULT_FLAG_*` 全量位表、双串口切换逻辑及安全握手细节见 [protocol-v1.md](protocol-v1.md)。
 
 ### 4.1 帧格式（小端序，无浮点字段）
 
@@ -117,15 +119,17 @@ DROP_BACKOUT_VERIFY (直线倒车退出 → 近视连续确认物块完整越过
 
 ## 6. 分阶段开发与上车验收清单
 
+> 详细上车接线、标定步骤与赛场调试流程见 [calibration-and-bringup.md](calibration-and-bringup.md)；桌面编译与宿主测试命令见 [testing-and-verification.md](testing-and-verification.md)。
+
 1. **阶段 A（本分支已完成固件与宿主验证）**：
    - `Class_Chassis_Drive`：复用 `Class_Wheel_LADRC`，补全 `(v, ω)` 差速运动学、双向定距直行、BMI088 闭环定角原地转向与堵转检测。
    - `Class_Servo_Controller` / `Class_PWM_Servo`：50 Hz 预装 PWM、软限位、缓动限速与无反馈到位延时估计。
-   - `rescue_protocol` + `rescue_mission` + FreeRTOS 集成 + `maixcam/` 触屏视觉程序与跨语言协议单测。
+   - `rescue_protocol` + `rescue_mission` + `USART1`/`USB CDC` 双通道通信 + FreeRTOS 集成 + `maixcam/` 触屏混合视觉（支持 YOLO11n/6 类模型与 LAB 回退）、单文件采图工具与跨语言/宿主单测。
 2. **阶段 B（台架无载上电验证 — 未上板前不可跳过）**：
    - 示波器核实 `PE9`、`PA0` 输出周期 `20 ms (50 Hz)`、脉宽范围与上电无毛刺。
    - 实测外接 5V BEC 在两舵机同时堵转起步时的压降，确认不引发 MC02 或 MaixCAM 复位。
    - 用 `BENCH_STRAIGHT` + `MSG_BENCH_ACTUATOR` 逐一标定倒 L 杆 `OPEN/CLOSED` 脉宽、俯仰舵机 `FAR/NEAR` 脉宽，确保不顶机械死点。
-   - 核实 `USART1` 与 MaixCAM `UART1` 双向通信、触屏选红蓝方时 MC02 WS2812 同步变色、拔线 `300 ms` 内自动停轮。
+   - 核实 `USB-C CDC` 与 `USART1` ↔ MaixCAM `UART1` 双向通信与自动切换、触屏选红蓝方时 MC02 WS2812 同步变色、拔线 `300 ms` 内自动停轮。
 3. **阶段 C（实物场地标定与首单闭环实测）**：
    - 在现场光照下更新 `maixcam/config.json` 中 4 类物块、红蓝区、紫色围栏 LAB 阈值及 `FAR/NEAR` 像素标定 ROI。
    - 用实际 3D 打印物块与 `300×60×10 mm` 减速带、`20 mm` 紫色斜坡围栏复测推板离地间隙、越坡推距和倒车复核距离。
