@@ -7,8 +7,26 @@ Wiring:
 """
 from __future__ import annotations
 
+from importlib.machinery import ModuleSpec
 from pathlib import Path
+import sys
 import time
+import types
+
+if not __package__:
+    _pkg_dir = str(Path(__file__).resolve().parent)
+    _pkg_name = "_maixcam_app"
+    _pkg = sys.modules.get(_pkg_name)
+    if _pkg is None or list(getattr(_pkg, "__path__", ())) != [_pkg_dir]:
+        for _mod_name in [k for k in sys.modules if k == _pkg_name or k.startswith(f"{_pkg_name}.")]:
+            del sys.modules[_mod_name]
+        _pkg = types.ModuleType(_pkg_name)
+        _pkg.__package__ = _pkg_name
+        _pkg.__path__ = [_pkg_dir]
+        _pkg.__spec__ = ModuleSpec(_pkg_name, loader=None, is_package=True)
+        _pkg.__spec__.submodule_search_locations = [_pkg_dir]
+        sys.modules[_pkg_name] = _pkg
+    __package__ = _pkg_name
 
 from .config import RescueVisionConfig
 from .protocol import (
@@ -33,6 +51,7 @@ from .protocol import (
     encode_set_config,
     encode_vision_state,
 )
+from .serial_link import DualSerialTransport, open_serial_link
 from .ui import TouchUIController, render_touch_overlay
 from .vision import RescueVisionProcessor, SpatialMotionEstimator, extract_blobs_from_maix_image
 from .yolo import HybridVisionExtractor, build_hybrid_extractor
@@ -93,8 +112,6 @@ def _open_camera(camera_mod, cfg: RescueVisionConfig, extractor: HybridVisionExt
 
 
 def run_maixcam(config_path: Path | None = None) -> None:
-    # 视觉主循环运行在 MaixCAM 上。每轮读 STM32 遥测、采图、识别、处理触屏，
-    # 再把视觉状态通过 UART1 发回 STM32 的 controlTask。
     from maix import app, camera, display, pinmap, touchscreen, uart
 
     cfg_file = config_path or (Path(__file__).resolve().parent / "config.json")
@@ -114,9 +131,12 @@ def run_maixcam(config_path: Path | None = None) -> None:
             flush=True,
         )
 
-    pinmap.set_pin_function(cfg.uart_tx_pin, "UART1_TX")
-    pinmap.set_pin_function(cfg.uart_rx_pin, "UART1_RX")
-    serial = uart.UART(cfg.uart_device, cfg.uart_baud)
+    serial = open_serial_link(cfg, uart, pinmap)
+    serial_gen = serial.generation
+    print(
+        f"[maixcam] serial mode={cfg.serial_mode} active={serial.link_tag} dev={serial.active_device or 'none'}",
+        flush=True,
+    )
 
     cam = _open_camera(camera, cfg, extractor)
     drain_depth = _effective_drain_frames(cam, extractor)
@@ -156,8 +176,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
     gate_settle_drain_remaining = 0
 
     def _observe_telemetry(tel: Telemetry) -> None:
-        # STM32 的到位标志说明 PWM 已到目标并等过稳定时间。相机和 NPU 可能仍留有早先的帧，
-        # 因此这里为每次动作重新登记要等的帧数。登记时使用遥测里的到位代号区分前后两次动作。
         nonlocal prev_camera_near, prev_camera_settled
         nonlocal prev_gate_open_settled, prev_gate_closed_settled
         nonlocal fenced_pre_match_gen, fenced_gate_close_gen, fenced_gate_open_gen
@@ -215,13 +233,22 @@ def run_maixcam(config_path: Path | None = None) -> None:
         now_s = time.monotonic()
         uptime_ms = int((now_s - start_s) * 1000.0)
 
-        # 1. 按接收顺序处理 STM32 遥测，从中读取舵机目标、到位标志和任务阶段。
-        #    一次读取可能包含多帧，逐帧处理才能捕捉中间的开合或俯仰变化。
-        raw = serial.read()
+        # 1. Service USB/UART link and read incoming telemetry frames from DM-MC02 in burst order
+        #    so a transient settle/pitch/gate transition within one serial.read() always re-arms drain.
+        serial.service(now_s)
+        raw = serial.read(now_s)
+        if serial.generation != serial_gen:
+            serial_gen = serial.generation
+            parser.reset()
+            print(
+                f"[maixcam] serial switched active={serial.link_tag} dev={serial.active_device or 'none'}",
+                flush=True,
+            )
         if raw:
             for frame in parser.feed(raw):
                 tel = decode_telemetry(frame)
                 if tel is not None:
+                    serial.mark_rx_valid(now_s)
                     telemetry = tel
                     _observe_telemetry(tel)
 
@@ -255,8 +282,8 @@ def run_maixcam(config_path: Path | None = None) -> None:
             and (1 <= tel_settle_gen <= 3)
         )
 
-        # 2. 舵机到位时，相机或推理队列里可能还有到位前的画面。排空这些帧期间
-        #    暂不回传到位确认，避免 STM32 用旧画面放行发车、闭杆或推货。
+        # 2. Capture frame; while draining buffered/in-flight pre-settle frames, withhold settled
+        #    camera/gate/cycle-gen acknowledgments so a pre-settle frame can NEVER authorize launch, close, or push.
         img = cam.read()
         if img is None:
             continue
@@ -281,8 +308,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
         if draining_gate_open:
             gate_open_drain_remaining -= 1
 
-        # 传给视觉处理器的到位条件还包括旧帧已排空。帧未排完时标记过渡视角，
-        # 这轮视觉状态仍可上报，但不会携带当前动作的到位代号。
         effective_camera_settled = camera_settled and (not draining_cam) and (not draining_pre_match)
         effective_gate_settled = (
             gate_settled
@@ -318,7 +343,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
         else:
             effective_gate_settle_gen = 0
 
-        # 提取物块与场地色块。双缓冲时用检测结果对应的画面做运动判断和屏幕叠加。
         blobs, aligned_img, frame_ready = extractor.extract(
             img,
             scan_unknown_near=(camera_near and effective_camera_settled),
@@ -333,16 +357,12 @@ def run_maixcam(config_path: Path | None = None) -> None:
         fps_ema = inst_fps if fps_ema <= 0.0 else (0.85 * fps_ema + 0.15 * inst_fps)
 
         if effective_camera_settled:
-            # 轮速表示车轮在动。只有画面稳定且帧间位移很小时，视觉才认为可能在打滑。
-            # 从检测结果对应的图像取亮度网格，避免双缓冲模式下用错帧。
             grid = _extract_motion_grid(aligned_img, cfg.motion_grid_w, cfg.motion_grid_h)
             motion_stalled, _ = motion_estimator.update(grid, now_s, wheels_moving=wheels_moving)
         else:
             motion_estimator.reset()
             motion_stalled = False
 
-        # 把检测框结合视角、队色和任务阶段转换为串口状态，包括目标方位、围框计数、
-        # 路径安全和卸货确认。STM32 根据这些字段决定下一步动作。
         vision_state = processor.process(
             blobs=blobs,
             camera_near_cmd=camera_near,
@@ -352,7 +372,6 @@ def run_maixcam(config_path: Path | None = None) -> None:
             carrying_casualty=carrying_casualty,
             max_materials_per_trip=telemetry.max_materials_per_trip or ui.config.max_materials_per_trip,
             motion_stalled=motion_stalled,
-            # 当前相机朝前，没有后向观测。STM32 根据自身记录的安全距离限制倒车。
             rear_clear=False,
             mission_state=telemetry.mission_state,
             gate_closed=gate_closed,
@@ -362,11 +381,10 @@ def run_maixcam(config_path: Path | None = None) -> None:
             gate_settle_gen=effective_gate_settle_gen,
         )
 
-        # 3. 读取触屏。STM32 确认发车后通过遥测锁定赛前设置。
+        # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
         tx, ty, pressed = ts.read()
         ui.handle_touch(tx, ty, bool(pressed), telemetry)
         if ui.vision_mode_dirty and not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
-            # 切换模式后清空运动估计和旧帧计数。模型不可用时，界面显示实际使用的识别模式。
             ui.vision_mode_dirty = False
             try:
                 extractor.set_backend(ui.vision_mode)
@@ -376,35 +394,36 @@ def run_maixcam(config_path: Path | None = None) -> None:
             motion_estimator.reset()
             cam_settle_drain_remaining = drain_depth
 
-        # 4. 按时间间隔发送消息。心跳间隔至少 200 ms，视觉间隔至少 50 ms，
-        #    赛前配置有改动立即发送，空闲时每隔至少 250 ms 重发。
+        # 4. Transmit protocol frames at controlled rates (20 Hz vision, 5 Hz heartbeat/config).
         if now_s - last_hb_s >= 0.20:
             last_hb_s = now_s
             ui_state = 1 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0
-            serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)))
+            serial.write(encode_heartbeat(tx_seq, Heartbeat(uptime_ms, 1, ui_state, 0)), now_s)
             tx_seq = (tx_seq + 1) & 0xFF
 
         if not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
             if ui.config_dirty or (now_s - last_cfg_s >= 0.25):
                 last_cfg_s = now_s
                 ui.config_dirty = False
-                serial.write(encode_set_config(tx_seq, ui.config))
+                serial.write(encode_set_config(tx_seq, ui.config), now_s)
                 tx_seq = (tx_seq + 1) & 0xFF
             bench_cmd = ui.pop_bench_cmd()
             if bench_cmd is not None:
-                serial.write(encode_bench_actuator(tx_seq, bench_cmd))
+                serial.write(encode_bench_actuator(tx_seq, bench_cmd), now_s)
                 tx_seq = (tx_seq + 1) & 0xFF
 
         if now_s - last_vis_s >= 0.05:
             last_vis_s = now_s
-            serial.write(encode_vision_state(tx_seq, vision_state))
+            serial.write(encode_vision_state(tx_seq, vision_state), now_s)
             tx_seq = (tx_seq + 1) & 0xFF
 
-        # 5. 在屏幕上叠加检测框、标定区域、触屏按钮及车辆状态。
+        # 5. Render camera feed + detections + calibrated ROIs + touchscreen UI.
         disp_img = aligned_img.resize(disp.width(), disp.height())
-        backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps"
+        backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps {serial.link_tag}"
         render_touch_overlay(disp_img, ui, telemetry, blobs=blobs, cfg=cfg, backend_tag=backend_tag)
         disp.show(disp_img)
+
+    serial.close()
 
 
 if __name__ == "__main__":

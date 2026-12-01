@@ -79,8 +79,6 @@ struct Struct_Mission_Config
     float drop_backout_speed_mps = 0.09f;
     float escape_backout_m = -0.14f;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
-
-    bool bench_square = false;                // 启用台架正方形路线。
 };
 
 struct Struct_Mission_Inputs

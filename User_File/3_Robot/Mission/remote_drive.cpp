@@ -31,13 +31,13 @@ bool Class_Remote_Drive::Update(const Struct_Sbus_Input &input, bool manual_allo
     }
 
     command.drive_action = drive_healthy ? DRIVE_ACTION_SOFT_STOP : DRIVE_ACTION_EMERGENCY_STOP;
-    if (!drive_healthy || !input.valid || stop_pressed)
+    if (!drive_healthy || stop_pressed)
     {
         Current = State::Disarmed;
         return true;
     }
 
-    if (!manual_allowed || input.left_switch >= Mission_Threshold)
+    if (!remote_selected)
     {
         const bool was_manual = Current == State::Manual;
         Current = State::Disarmed;
@@ -51,6 +51,12 @@ bool Class_Remote_Drive::Update(const Struct_Sbus_Input &input, bool manual_allo
     if (input.left_switch < Stop_Threshold)
     {
         Current = State::Awaiting_Neutral;
+        return true;
+    }
+
+    if (Current == State::Mission)
+    {
+        Current = State::Disarmed;  // 中档上线必须先回低档，再回中使能。
         return true;
     }
 

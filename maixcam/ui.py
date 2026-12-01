@@ -247,6 +247,19 @@ def render_touch_overlay(
                 if getattr(b, "score", None) is not None:
                     tag = f"{tag}:{b.score:.2f}"
                 img.draw_string(bx + 2, max(40, by + 2), tag, color=col, scale=0.8)
+                if b.label in ("red_zone", "blue_zone") and bw >= 24 and bh >= 16:
+                    div_src = getattr(b, "divider_x", None)
+                    div_px = int((div_src if div_src is not None else b.cx) * sx)
+                    div_col = c_amber if div_src is not None else c_white
+                    if hasattr(img, "draw_line"):
+                        img.draw_line(div_px, by, div_px, by + bh, color=div_col, thickness=2 if div_src is not None else 1)
+                    mat_left = (
+                        cfg.material_half_on_left_red if b.label == "red_zone" else cfg.material_half_on_left_blue
+                    )
+                    left_lbl, right_lbl = ("MAT", "CAS") if mat_left else ("CAS", "MAT")
+                    mid_y = max(40, by + bh // 2 - 4)
+                    img.draw_string(max(bx + 2, (bx + div_px) // 2 - 10), mid_y, left_lbl, color=c_white, scale=0.7)
+                    img.draw_string(max(div_px + 2, (div_px + bx + bw) // 2 - 10), mid_y, right_lbl, color=c_white, scale=0.7)
 
     line1, line2 = ui.hud_summary_lines(telemetry)
     if backend_tag:

@@ -1,0 +1,20 @@
+id: test1128
+name: test1128
+version: 1.0.0
+author: '1'
+icon: ''
+desc: '1'
+files:
+  - __init__.py
+  - capture_dataset.py
+  - capture_standalone.py
+  - config.json
+  - config.py
+  - main.py
+  - protocol.py
+  - README.md
+  - serial_link.py
+  - ui.py
+  - vision.py
+  - yolo_dataset.yaml
+  - yolo.py

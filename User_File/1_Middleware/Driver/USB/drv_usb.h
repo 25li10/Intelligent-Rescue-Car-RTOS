@@ -34,10 +34,12 @@
 /* Exported types ------------------------------------------------------------*/
 
 /**
- * @brief UART通信接收回调函数数据类型
+ * @brief USB通信接收回调函数数据类型
  *
  */
 typedef void (*USB_Callback)(uint8_t *Buffer, uint16_t Length);
+
+typedef void (*USB_Tx_Callback)(bool Completed);
 
 /**
  * @brief USB通信处理结构体
@@ -45,15 +47,15 @@ typedef void (*USB_Callback)(uint8_t *Buffer, uint16_t Length);
 struct Struct_USB_Manage_Object
 {
     USB_Callback Callback_Function;
+    USB_Tx_Callback Tx_Callback_Function;
 
-    // 双缓冲适配的缓冲区以及当前激活的缓冲区
-    uint8_t Rx_Buffer_0[USB_BUFFER_SIZE];
-    uint8_t Rx_Buffer_1[USB_BUFFER_SIZE];
-    uint8_t *Rx_Buffer_Active;
+    // 指向最近一次 USB OUT 接收缓冲区（供 Plotter 等上层兼容读取）
     uint8_t *Rx_Buffer_Ready;
 
-    // 接收时间戳
+    // 接收时间戳与链路状态/重枚举纪元
     uint64_t Rx_Time_Stamp;
+    volatile bool Link_Configured;
+    volatile uint32_t Rx_Epoch;
 };
 
 /* Exported variables --------------------------------------------------------*/
@@ -65,6 +67,14 @@ extern struct Struct_USB_Manage_Object USB0_Manage_Object;
 /* Exported function declarations --------------------------------------------*/
 
 void USB_Init(USB_Callback Callback_Function);
+
+void USB_Set_Tx_Callback(USB_Tx_Callback Callback_Function);
+
+bool USB_Is_Rx_Healthy(void);
+
+bool USB_Is_Tx_Ready(void);
+
+uint32_t USB_Get_Rx_Epoch(void);
 
 uint8_t USB_Transmit_Data(uint8_t *Data, uint16_t Length);
 

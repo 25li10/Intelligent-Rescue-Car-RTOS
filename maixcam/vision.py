@@ -71,6 +71,7 @@ class Blob:
     in_sweep: Optional[bool] = None
     from_yolo: bool = False
     score: Optional[float] = None
+    divider_x: Optional[float] = None
 
     @property
     def cx(self) -> float:
@@ -435,7 +436,6 @@ class RescueVisionProcessor:
         self._drop_baseline = None
 
     def bearing_mrad(self, cx: float) -> int:
-        # 用目标中心距画面中心的像素偏移和水平视场角估算方位，串口用毫弧度。
         # Positive error means target is to the LEFT of image center (matches +omega CCW).
         half_w = 0.5 * self.cfg.frame_width
         norm = (half_w - cx) / max(1.0, half_w)
@@ -443,8 +443,6 @@ class RescueVisionProcessor:
         return int(round(norm * 0.5 * hfov_rad * 1000.0))
 
     def estimate_far_distance_mm(self, bottom_y: int) -> int:
-        # 远视用物块底边相对地平线的像素距离估算地面距离。底边越靠近画面下方，
-        # 估计距离越近。far_horizon_y 和 far_dist_k 是相机姿态对应的标定参数。
         dy = max(8, bottom_y - self.cfg.far_horizon_y)
         dist = int(round(self.cfg.far_dist_k / dy))
         return max(80, min(3000, dist))
@@ -460,8 +458,7 @@ class RescueVisionProcessor:
         first_green_unlocked: bool,
         hazards: List[Blob],
     ) -> Optional[Blob]:
-        # 首单只选绿块，解锁后按橘、黑、绿排序。同类候选优先选远离危险块的，
-        # 再比较估计距离和偏离画面中心的程度。
+        # Rule priority: before unlock ONLY green; after unlock orange (15) > black (10) > green (5).
         priority = {"orange": 3, "black": 2, "green": 1}
         candidates: List[Tuple[int, int, float, Blob]] = []
         for b in blocks:
@@ -496,13 +493,13 @@ class RescueVisionProcessor:
             self.cfg.material_half_on_left_red if team == TEAM_RED else self.cfg.material_half_on_left_blue
         )
         want_left = (not carrying_casualty) if material_left else carrying_casualty
-        divider_x = home.cx
+        divider_x = float(home.divider_x) if home.divider_x is not None else home.cx
         margin = float(self.cfg.half_match_margin_px)
         left_bounds = (float(home.x), divider_x - margin)
         right_bounds = (divider_x + margin, float(home.x2))
         if want_left:
-            return left_bounds, right_bounds, home.x + 0.25 * home.w
-        return right_bounds, left_bounds, home.x + 0.75 * home.w
+            return left_bounds, right_bounds, 0.5 * (home.x + divider_x)
+        return right_bounds, left_bounds, 0.5 * (divider_x + home.x2)
 
     def _target_half_bounds(self, home: Blob, team: int, carrying_casualty: bool) -> Tuple[float, float, float]:
         """Return (half_x1, half_x2, aim_x) strictly inside own target half past the 20 mm divider."""
@@ -561,6 +558,56 @@ class RescueVisionProcessor:
             mis[idx] += 1
         return (tgt[0], tgt[1], tgt[2]), (oth[0], oth[1], oth[2]), (mis[0], mis[1], mis[2])
 
+    def _select_own_home_blob(self, own_zones: List[Blob]) -> Optional[Blob]:
+        """Return the whole safe-zone blob, merging two LAB halves split by the 20 mm black divider."""
+        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        yolo_zones = [z for z in own_zones if z.from_yolo and z.pixels >= min_yolo_zone_px]
+        if yolo_zones:
+            return max(yolo_zones, key=lambda z: (z.score or 0.0, z.pixels))
+
+        min_half_px = max(1, self.cfg.min_zone_pixels // 2)
+        lab_zones = sorted(
+            (z for z in own_zones if not z.from_yolo and z.pixels >= min_half_px),
+            key=lambda z: z.pixels,
+            reverse=True,
+        )
+        if len(lab_zones) >= 2:
+            a, b = sorted((lab_zones[0], lab_zones[1]), key=lambda z: z.cx)
+            v_overlap = min(a.y2, b.y2) - max(a.y, b.y)
+            min_h = max(1, min(a.h, b.h))
+            max_h = max(1, max(a.h, b.h))
+            gap_x = b.x - a.x2
+            max_div_gap = max(self.cfg.half_match_margin_px * 2, int(0.35 * max(a.w, b.w)))
+            area_ratio = min(a.pixels, b.pixels) / float(max(1, max(a.pixels, b.pixels)))
+            total_px = a.pixels + b.pixels
+            if (
+                total_px >= self.cfg.min_zone_pixels
+                and v_overlap >= 0.50 * min_h
+                and (min_h / float(max_h)) >= 0.55
+                and area_ratio >= 0.35
+                and 0 <= gap_x <= max_div_gap
+                and (b.cx - a.cx) > abs(b.cy - a.cy)
+            ):
+                ux1 = min(a.x, b.x)
+                uy1 = min(a.y, b.y)
+                ux2 = max(a.x2, b.x2)
+                uy2 = max(a.y2, b.y2)
+                uw = max(1, ux2 - ux1)
+                uh = max(1, uy2 - uy1)
+                return Blob(
+                    label=a.label,
+                    x=ux1,
+                    y=uy1,
+                    w=uw,
+                    h=uh,
+                    pixels=total_px,
+                    density=min(1.0, total_px / float(uw * uh)),
+                    from_yolo=False,
+                    divider_x=0.5 * (a.x2 + b.x),
+                )
+        full_lab = [z for z in lab_zones if z.pixels >= self.cfg.min_zone_pixels]
+        return full_lab[0] if full_lab else None
+
     def _evaluate_home_zone(
         self,
         zones: List[Blob],
@@ -571,30 +618,50 @@ class RescueVisionProcessor:
         own_label = "red_zone" if team == TEAM_RED else ("blue_zone" if team == TEAM_BLUE else "")
         opp_label = "blue_zone" if team == TEAM_RED else ("red_zone" if team == TEAM_BLUE else "")
 
-        own_zones = [z for z in zones if z.label == own_label and z.pixels >= self.cfg.min_zone_pixels]
-        opp_zones = [z for z in zones if z.label == opp_label and z.pixels >= self.cfg.min_zone_pixels]
+        min_yolo_zone_px = max(self.cfg.yolo_min_box_pixels, 200)
+        own_zones = [z for z in zones if z.label == own_label]
+        opp_zones = [
+            z
+            for z in zones
+            if z.label == opp_label
+            and z.pixels >= (min_yolo_zone_px if z.from_yolo else self.cfg.min_zone_pixels)
+        ]
         opp_near = any(z.y2 >= self.cfg.opponent_zone_near_y for z in opp_zones)
 
-        if not own_zones:
+        home = self._select_own_home_blob(own_zones)
+        if home is None:
             return None, None, False, opp_near, 0, 0
-
-        home = max(own_zones, key=lambda z: z.pixels)
         half_x1, half_x2, aim_x = self._target_half_bounds(home, team, carrying_casualty)
         home_err_mrad = self.bearing_mrad(aim_x)
 
         # Associate a purple ramp horizontally overlapping own safe zone AND vertically adjacent
         # to home's lower approach edge; fail closed if none or multiple ambiguous ramps match.
+        # For 6-class YOLO whole-zone boxes (which enclose the 3D purple frame), allow up to max_gap
+        # of outer-box bottom padding while keeping the ramp strictly in the lower approach band.
         max_gap = max(0, int(self.cfg.ramp_home_max_gap_px))
-        assoc_ramps = [
-            r
-            for r in ramps
-            if r.x < home.x2
-            and r.x2 > home.x
-            and r.y > home.y
-            and r.y >= home.y2 - max(r.h, max_gap)
-            and r.y <= home.y2 + max_gap
-            and r.y2 >= home.y2 - max_gap
-        ]
+        if home.from_yolo:
+            min_ramp_y = max(home.y + int(0.35 * home.h), home.y2 - max_gap)
+            assoc_ramps = [
+                r
+                for r in ramps
+                if r.x < home.x2
+                and r.x2 > home.x
+                and r.y > home.y + int(0.35 * home.h)
+                and r.y >= home.y2 - r.h - max_gap
+                and r.y <= home.y2 + max_gap
+                and r.y2 >= min_ramp_y
+            ]
+        else:
+            assoc_ramps = [
+                r
+                for r in ramps
+                if r.x < home.x2
+                and r.x2 > home.x
+                and r.y > home.y
+                and r.y >= home.y2 - max(r.h, max_gap)
+                and r.y <= home.y2 + max_gap
+                and r.y2 >= home.y2 - max_gap
+            ]
         assoc_ramp = assoc_ramps[0] if len(assoc_ramps) == 1 else None
         ramp_y = assoc_ramp.y2 if assoc_ramp is not None else home.y2
         home_dist_mm = self.estimate_far_distance_mm(ramp_y)
@@ -650,8 +717,8 @@ class RescueVisionProcessor:
         gate_settled: Optional[bool],
         drop_pushing: bool,
     ) -> Tuple[bool, Tuple[int, int, int]]:
-        # 基准记录推进前围框物块和安全区两半区各有几块。闭杆且场地条件合规时刷新，
-        # 开杆后冻结，倒车复核时仍使用这组数字。开始推进后停止报告推进前的就绪标志。
+        # Retain frozen baseline for delivery verification during push/backout, but NEVER report
+        # pre-push baseline authorization as ready once pushing or outside MISSION_DROP_OPEN_AND_PUSH!
         if drop_pushing or (mission_state is not None and mission_state != MISSION_DROP_OPEN_AND_PUSH):
             return False, (0, 0, 0)
         if not corral_safe or not drop_path_hazards_clear or home is None or assoc_ramp is None:
@@ -774,8 +841,7 @@ class RescueVisionProcessor:
         if mis_now != (0, 0, 0):
             return False
 
-        # 对目标半区的绿、黑、橘逐项减去卸货前计数。三项增量必须与本趟围框货物一致。
-        # 再查另一半区的变化，防止把己方半区原有的物块移动算作本次交付。
+        # Verify post-push delta in the target half matches the current trip's exact cargo count & classes.
         delta_target = (
             tgt_now[0] - base.target_half_counts[0],
             tgt_now[1] - base.target_half_counts[1],
@@ -813,8 +879,6 @@ class RescueVisionProcessor:
         pre_match_settle_gen: int = 0,
         gate_settle_gen: int = 0,
     ) -> VisionState:
-        # 每帧用独立序号标记。主循环传入包含排空状态的到位条件，
-        # 这里据此标记远视、近视或过渡视角。
         self._frame_seq = (self._frame_seq + 1) & 0xFFFF
         view = CAMERA_VIEW_TRANSITION
         if camera_settled:
@@ -888,7 +952,6 @@ class RescueVisionProcessor:
             if half_match:
                 flags |= VIS_FLAG_HOME_HALF_MATCH
 
-        # 远视提供找目标和找安全区所需的方位、距离等信息。
         if view == CAMERA_VIEW_FAR:
             if (
                 not camera_near_cmd
@@ -914,7 +977,6 @@ class RescueVisionProcessor:
             else:
                 state.confidence = 70
 
-        # 近视核对围框内各类物块数量、杆的扫掠区域及卸货通道，并生成入区确认。
         elif view == CAMERA_VIEW_NEAR:
             corral_roi = self.cfg.near_corral_roi
             sweep_roi = self.cfg.near_sweep_roi
@@ -1273,9 +1335,6 @@ def _tier1_find_components(
 
 def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_near: bool = False) -> List[Blob]:
     """Run LAB blob detection on a MaixPy image object, plus component-exact unknown foreground scan."""
-    # 先根据颜色阈值提取场地区域和物块，再对重叠类别做消歧。
-    # 稳定近视时继续找围框、扫掠区和推进通道内无法解释的前景。
-    # 图像支持逐像素读取时统计真实连通块，支持二值图时走掩膜路径，最后才使用色块接口回退。
     blobs: List[Blob] = []
     verified_by_label: dict[str, List[Blob]] = {lbl: [] for lbl in (_SURFACE_LABELS + _OBJECT_LABELS)}
     unverified_by_label: dict[str, List[Blob]] = {lbl: [] for lbl in (_SURFACE_LABELS + _OBJECT_LABELS)}
@@ -1458,8 +1517,8 @@ def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_nea
                 return comps8
         return comps
 
-    # 先找安全区和紫坡。红区与橘块阈值重叠时，后续可据此判断像素属于场地还是独立物块。
-    # 浅蓝危险块仍单独保留，供围框与扫掠区判断。
+    # Extract surfaces first so custom overlapping LAB bands (e.g. red_zone vs orange) can resolve
+    # exact-component surface/object ambiguity without ever suppressing genuine cyan hazards.
     ordered_labels = [lbl for lbl in (_SURFACE_LABELS + _OBJECT_LABELS) if lbl in cfg.lab_thresholds]
     for lbl in cfg.lab_thresholds:
         if lbl not in ordered_labels:
@@ -1943,8 +2002,7 @@ def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_nea
                         "unknown", prev.x, prev.y, prev.w, prev.h, px, min(1.0, px / float(prev.w * prev.h)), ic, isw
                     )
 
-        # 逐像素路径。把已确认的连通物块标入掩膜，只对剩下的非地板像素重新分组。
-        # 这样位于已知物块外接框内的另一块障碍仍会被发现。
+        # Tier 1: Exact per-pixel verified connected-component mask + tight unexplained connected components!
         if get_lab is not None:
             explained = [[False] * fw for _ in range(fh)]
             for ax, ay in accounted_obj_pts:
@@ -2093,8 +2151,7 @@ def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_nea
                         _emit_unknown(Blob("unknown", mx1, my1, mw, mh, tot, min(1.0, tot / float(mw * mh)), m_ic, m_isw))
             return blobs
 
-        # 二值图路径。用 MaixPy 的裁剪、二值化和色块接口获得连通区域，
-        # 计算哪些像素已被已知物块或场地解释，再输出剩余的紧致区域。
+        # Tier 2: Real MaixPy Image exact component-level unknown detection using ONLY crop/binary/find_blobs!
         # Set A: pixels matching NEITHER floor NOR any calibrated class (exact tight connected components).
         # Set B: connected components of calibrated classes that FAILED verification (e.g. 81-px detached
         #        purple patch inside a C-shaped ramp), checked against overlapping verified classes.
@@ -2752,8 +2809,7 @@ def extract_blobs_from_maix_image(img, cfg: RescueVisionConfig, scan_unknown_nea
                         )
             return blobs
 
-        # 只有 find_blobs 时回退到颜色连通块。保留像素原先所属的色块范围，
-        # 避免外接框重叠时把另一个障碍误归到已确认的货物里。
+        # Tier 3: Fallback for find_blobs-only mocks without pixel access or binary().
         # Always subtract verified/accounted component occupancy BEFORE deduplicating residuals so
         # an unexplained foreground patch sharing an AABB with a concave conflict is never skipped.
         emitted_tier3_residuals: set[Tuple[int, int, int, int]] = set()

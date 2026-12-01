@@ -13,30 +13,6 @@ static constexpr uint16_t Restart_Delayed_Seq_Max = 32U;
 static constexpr uint16_t Restart_Max_Seq_Step = 4U; // Captures can be skipped between UART sends
 static constexpr uint8_t Restart_Confirm_Frames = 3U;
 
-static constexpr uint8_t Bench_Square_Segment_Count = 8U;  // 四段直行和四次转向。
-static constexpr uint32_t Bench_Square_Distance_Timeout_Ms = 20000U;
-static constexpr uint32_t Bench_Square_Turn_Timeout_Ms = 8000U;
-static constexpr uint32_t Bench_Square_Stop_Margin_Ms = 3000U;
-
-static void Command_Bench_Square_Segment(uint8_t segment, Struct_Mission_Output &out)
-{
-    // 从第 0 段起交替下发 1 米前进和原地右转 90°。
-    if (segment % 2U == 0U)
-    {
-        out.drive_action = DRIVE_ACTION_START_DISTANCE;
-        out.distance_m = 1.0f;
-        out.speed_mps = 0.13f;
-        out.motion_timeout_ms = Bench_Square_Distance_Timeout_Ms;
-    }
-    else
-    {
-        out.drive_action = DRIVE_ACTION_START_TURN;
-        out.delta_yaw_rad = -1.5707963f;  // 车体航向左转为正，右转 90° 使用负的 π/2。
-        out.angular_rad_s = 0.60f;
-        out.motion_timeout_ms = Bench_Square_Turn_Timeout_Ms;
-    }
-}
-
 void Class_Rescue_Mission::On_Heartbeat(const Struct_Vision_Heartbeat &hb, uint32_t now_ms)
 {
     // A backwards uptime (other than a normal uint32 wrap) fences the old session.
@@ -86,8 +62,6 @@ bool Class_Rescue_Mission::On_Set_Config(const Struct_Match_Config_Cmd &cfg)
     return true;
 }
 
-// 每帧带 16 位序号。重复帧和晚到的旧帧无法刷新视觉超时计时。
-// MaixCAM 重启后序号可能从低值重新开始。心跳或跨多次接收的递增序号可用于确认新会话。
 bool Class_Rescue_Mission::Accept_Vision_Sequence(uint16_t seq, uint32_t now_ms)
 {
     if (!Vision_Received || Awaiting_Vision_Sequence_Base)
@@ -145,8 +119,6 @@ bool Class_Rescue_Mission::Accept_Vision_Sequence(uint16_t seq, uint32_t now_ms)
     return delta < 0x8000U;
 }
 
-// controlTask 收到合法的新视觉帧后调用。保存最新视角和识别结果，同时记录
-// 对手接近、近视异常或卸货路径受阻等事件，避免同批到达的后续帧覆盖这些事件。
 bool Class_Rescue_Mission::On_Vision_State(const Struct_Vision_State &vis, uint32_t now_ms)
 {
     if (vis.camera_view > CAMERA_VIEW_NEAR || vis.target_type > TARGET_CYAN_HAZARD || vis.confidence > 100U ||
@@ -387,9 +359,6 @@ bool Class_Rescue_Mission::Is_Target_Eligible(uint8_t target_type) const
            target_type == TARGET_ORANGE_CASUALTY;
 }
 
-// 先检查围框和倒 L 杆扫掠区的安全标志，再判断货物组合。
-// 空围框可以继续等新帧。有危险物、未知物或装载不合规时进入分离流程。
-// 首单只允许一块绿色物资。解锁后橘色伤员单运，绿黑物资按界面配置限量混运。
 Enum_Corral_Verdict Class_Rescue_Mission::Validate_Corral(const Struct_Vision_State &vis) const
 {
     const bool safe_flags = (vis.flags & VIS_FLAG_CORRAL_SAFE) != 0U &&
@@ -516,9 +485,6 @@ void Class_Rescue_Mission::Record_Progress(uint32_t now_ms, bool reset_escapes)
     }
 }
 
-// 返回本次可授权的倒车距离，单位米，调用方用负号生成倒车命令。
-// 视觉有效且周围没有对手警告时，优先使用后方传感器许可。否则使用车刚刚正向经过、
-// 并由状态机记录的安全距离，扣除制动余量，低于最小倒车距离时返回 0。
 float Class_Rescue_Mission::Available_Reverse_M(bool vision_fresh, bool rear_sensor_clear,
                                                 bool opponent_alert, float requested_abs_m) const
 {
@@ -556,8 +522,6 @@ bool Class_Rescue_Mission::Is_Active_Reverse_State() const
            (State == MISSION_ESCAPE_RECOVERY && (Sub_Phase == 0U || Sub_Phase == 1U));
 }
 
-// 固件要看到底盘动作结束、双轮处于低速，再确认两路轮速来自停车边界之后。
-// 序号或时间戳有变化即表示该轮收到了新反馈，两轮都满足才能解除停车联锁。
 bool Class_Rescue_Mission::Is_Fresh_Standstill(const Struct_Mission_Inputs &in) const
 {
     if (in.chassis_active || !in.wheels_still)
@@ -642,13 +606,6 @@ void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float r
     }
 }
 
-/**
- * @brief 根据本轮输入、最新视觉帧和当前状态决定下一步动作。
- * @param in 控制任务采集的硬件就绪状态、按键、轮速和位移反馈、舵机到位标志及时间。
- * @return 本轮的底盘动作和舵机目标，由控制任务执行。
- * @details 先处理全局停车条件，再进入 switch 中对应的比赛阶段。
- * 每次调用只推进一小步。动作跨多轮执行，完成、超时或被打断时才切换状态。
- */
 Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &in)
 {
     Struct_Mission_Output out{};
@@ -999,9 +956,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
 
     switch (State)
     {
-    // 赛前保持车轮停转，比赛模式将倒 L 杆打开、相机抬到远视位。
-    // 舵机到位后先丢弃旧串口数据，等 MaixCAM 回传本次到位后采集的远视帧。
-    // 硬件就绪后，比赛发车还要求队色明确、视觉有效且无对手警告。台架只走定距分支。
     case MISSION_PRE_MATCH:
         out.drive_action = DRIVE_ACTION_IDLE;
         if (Run_Mode != RESCUE_MODE_BENCH_STRAIGHT)
@@ -1069,14 +1023,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             if (Run_Mode == RESCUE_MODE_BENCH_STRAIGHT)
             {
                 Enter_State(MISSION_BENCH_STRAIGHT, in.now_ms);
-                if (Config.bench_square)
-                {
-                    Command_Bench_Square_Segment(Sub_Phase, out);  // 按键发车时只提交第一段。
-                }
-                else
-                {
-                    out.drive_action = DRIVE_ACTION_BENCH_STRAIGHT;
-                }
+                out.drive_action = DRIVE_ACTION_BENCH_STRAIGHT;
             }
             else if ((Team == RESCUE_TEAM_RED || Team == RESCUE_TEAM_BLUE) &&
                      vision_fresh &&
@@ -1115,65 +1062,15 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 台架正方形按段下发动作。每段结束且双轮停稳后才进入下一段。
     case MISSION_BENCH_STRAIGHT:
-        if (!Config.bench_square)
+        out.drive_action = DRIVE_ACTION_BENCH_STRAIGHT;
+        if (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U)
         {
-            out.drive_action = DRIVE_ACTION_BENCH_STRAIGHT;
-            if (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U)
-            {
-                Enter_State(MISSION_PRE_MATCH, in.now_ms);
-                out.drive_action = DRIVE_ACTION_IDLE;
-            }
-            break;
-        }
-
-        out.drive_action = DRIVE_ACTION_KEEP;  // 持续更新当前动作，保留本段的编码器与 IMU 起点。
-        if (in.chassis_motion_aborted || in.chassis_stalled)
-        {
-            Enter_State(MISSION_PRE_MATCH, in.now_ms);  // 中断或堵转后终止整圈，等待新的启动按键。
-            out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-        }
-        else if (Sub_Phase == Bench_Square_Segment_Count)
-        {
-            // 中途按键后只等待减速停车完成。
-            if (!in.chassis_active)
-            {
-                Enter_State(MISSION_PRE_MATCH, in.now_ms);
-                out.drive_action = DRIVE_ACTION_IDLE;
-            }
-        }
-        else if (in.button_pressed)
-        {
-            Sub_Phase = Bench_Square_Segment_Count;  // 标记剩余路线已取消。
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
-        }
-        else if (!in.chassis_active && in.chassis_motion_done && in.wheels_still)
-        {
-            ++Sub_Phase;  // 当前段完成且车轮停稳，推进到下一段。
-            if (Sub_Phase == Bench_Square_Segment_Count)
-            {
-                Enter_State(MISSION_PRE_MATCH, in.now_ms);  // 第四次右转后停车并回到待机。
-                out.drive_action = DRIVE_ACTION_IDLE;
-            }
-            else
-            {
-                State_Enter_Ms = in.now_ms;  // 更新本段计时起点。
-                Command_Bench_Square_Segment(Sub_Phase, out);
-            }
-        }
-        else if ((!in.chassis_active && !in.chassis_motion_done) ||
-                 (uint32_t)(in.now_ms - State_Enter_Ms) >=
-                     ((Sub_Phase % 2U == 0U) ? Bench_Square_Distance_Timeout_Ms : Bench_Square_Turn_Timeout_Ms) +
-                         Bench_Square_Stop_Margin_Ms)
-        {
-            Enter_State(MISSION_PRE_MATCH, in.now_ms);  // 启动失败或长时间未停稳时取消后续动作。
-            out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
+            Enter_State(MISSION_PRE_MATCH, in.now_ms);
+            out.drive_action = DRIVE_ACTION_IDLE;
         }
         break;
 
-    // 发车时下发一次定距命令。本阶段用 KEEP 继续执行，等走完才进入原地搜索。
-    // 定距动作中断或启动失败时，按当前还能确认的后方距离进入脱困。
     case MISSION_LAUNCH_CROSS_BUMPS:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
@@ -1195,8 +1092,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 无可用目标时原地低速扫描，红蓝队用不同旋转方向。如果视角还在切换就先停车等。
-    // 看到规则允许的目标后，先停下扫描，再进入接近阶段。
     case MISSION_SEARCH_TARGET:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
@@ -1220,8 +1115,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 目标在画面中偏左或偏右时，角速度随方位误差调整。偏得越多，前进越慢，
-    // 偏差过大时只转向。目标变得无效则回去搜索，距离和对准条件都满足才低头检查。
     case MISSION_APPROACH_TARGET:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
@@ -1260,8 +1153,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 停车后等相机到近视位，只用新帧累计确认次数。遇到错视角或空围框会打断累计。
-    // 连续确认合法货物后记录每种颜色的数量，开始闭杆。超时或发现危险物就进入分离流程。
     case MISSION_INSPECT_CORRAL:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = true;
@@ -1323,8 +1214,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 分离时保持开杆。根据视觉和后方许可决定能否退、能退多远，再转一个角度换方向。
-    // 倒车途中许可失效时立刻停止，等双轮新反馈确认已停稳才能转向。
     case MISSION_BACK_OUT_SEPARATE:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
@@ -1453,8 +1342,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 闭杆期间维持停车和近视检查。发现新危险物或视角中断时撤销此次闭杆。
-    // 杆到位后才发出本次闭杆代号，等 MaixCAM 排空旧图并回传匹配代号，再复核框内货物。
     case MISSION_CLOSE_GATE_VERIFY:
         Gate_Closed_Cmd = true;
         Camera_Near_Cmd = true;
@@ -1568,7 +1455,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 带着已确认的货物抬头搜索本方安全区。没有有效目标时原地转，看到安全区后切换到接近。
     case MISSION_FIND_HOME:
         Gate_Closed_Cmd = true;
         Camera_Near_Cmd = false;
@@ -1590,8 +1476,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 根据本方安全区目标的方位调整车头。靠近时若对错半区，停止前进并继续对准。
-    // 半区正确、距离足够近且角度偏差足够小时，停下并将相机切到近视。
     case MISSION_APPROACH_HOME:
         Gate_Closed_Cmd = true;
         Camera_Near_Cmd = false;
@@ -1635,15 +1519,10 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 卸货分三步。阶段 0 保持停车，连续确认货物、目标半区、通道和卸货前计数。
-    // 阶段 1 开杆，等到位后的近视帧回传本次开杆代号。阶段 2 才启动低速定距推进。
-    // 推进期间继续检查危险物和未知障碍，条件失效时停车并等待新反馈。
     case MISSION_DROP_OPEN_AND_PUSH:
         Camera_Near_Cmd = true;
         if (Sub_Phase == 0U)
         {
-            // 闭杆检查阶段。车还没停稳或相机还没到位时清除连续确认计数。
-            // 后续条件失败时按原因分流，货物异常去分离，半区错误则重新对准。
             out.drive_action = DRIVE_ACTION_SOFT_STOP;
             if (in.chassis_active || !in.wheels_still || !in.camera_settled)
             {
@@ -1724,8 +1603,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         else if (Sub_Phase == 1U)
         {
             Gate_Closed_Cmd = false;
-            // 开杆后检查货物数量是否仍与闭杆时一致。即使 PWM 已到目标，
-            // 也要等新的近视帧匹配本次开杆代号，才开始推进。
             out.drive_action = DRIVE_ACTION_SOFT_STOP;
             if ((uint32_t)(in.now_ms - State_Enter_Ms) >= 3000U)
             {
@@ -1904,9 +1781,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 推货后先确认停车。后方条件允许时定距退出，否则留在原地检查。
-    // 等底盘停稳且连续收到有效的近视卸货确认，才累计交付数量和解锁首单。
-    // 验证超时则结束本次尝试，回到搜索阶段。
     case MISSION_DROP_BACKOUT_VERIFY:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = true;
@@ -2051,8 +1925,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 堵转、视觉打滑或避让触发脱困。等待停车后选择限距倒退或原地转向，
-    // 转向完成后重新找目标或恢复找安全区，具体取决于当前是否保有货物。
     case MISSION_ESCAPE_RECOVERY:
         if (Sub_Phase == 3U)
         {
@@ -2191,7 +2063,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         break;
 
-    // 比赛结束和故障锁停在后续周期都输出空闲动作，同时请求开杆和相机远视。
     case MISSION_MATCH_FINISHED:
     case MISSION_FAULT_STOP:
     default:

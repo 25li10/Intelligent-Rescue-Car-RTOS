@@ -9,6 +9,11 @@ constexpr uint8_t Flags_Index = 23U;
 void Class_Sbus_Decoder::Push_Bytes(const uint8_t *bytes, uint16_t length, uint32_t now_ms)
 {
     Check_Timeout(now_ms);
+    if (bytes == nullptr || length == 0U)
+    {
+        return;
+    }
+
     for (uint16_t i = 0U; i < length; ++i)
     {
         if (Frame_Size == 0U && bytes[i] != Frame_Start)
