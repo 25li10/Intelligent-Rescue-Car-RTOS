@@ -1,6 +1,8 @@
 # 6S 电池电压监测
 
-电机目标转速暂设为 `0 rpm`，位置为
+> **现行固件状态说明**：以下正文中的“目标转速暂设为 `0 rpm`”为 2026-11-15 电池监测初版记录。当前固件已集成整车任务状态机与差速底盘控制（`M2006_Forward_Rpm = 50.0f`，默认零扭矩待命、按 `PA15` 启动，且欠压锁死同步关断 `DC24_0/1`、`DC5` 与双舵机 PWM），详见 [rescue-architecture.md](rescue-architecture.md) 与 [calibration-and-bringup.md](calibration-and-bringup.md)。
+
+电机目标转速在 2026-11-15 初版验证时暂设为 `0 rpm`（现已由任务与底盘模块控制），位置为
 `User_File/4_Task/tsk_config_and_callback.cpp` 的 `M2006_Forward_Rpm`。
 
 使用 MC02 已配置的 PC4 / ADC1_INP4，通过 DMA 循环采样。

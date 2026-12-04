@@ -43,8 +43,38 @@ extern "C" uint8_t UserRxBufferHS[APP_RX_DATA_SIZE];
 void USB_Init(USB_Callback Callback_Function)
 {
     USB0_Manage_Object.Callback_Function = Callback_Function;
+    USB0_Manage_Object.Rx_Buffer_Ready = UserRxBufferHS;
+}
 
-    USB0_Manage_Object.Rx_Buffer_Active = UserRxBufferHS;
+void USB_Set_Tx_Callback(USB_Tx_Callback Callback_Function)
+{
+    USB0_Manage_Object.Tx_Callback_Function = Callback_Function;
+}
+
+bool USB_Is_Rx_Healthy(void)
+{
+    return USB0_Manage_Object.Link_Configured &&
+           (hUsbDeviceHS.dev_state == USBD_STATE_CONFIGURED) &&
+           (hUsbDeviceHS.pClassData != nullptr);
+}
+
+bool USB_Is_Tx_Ready(void)
+{
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    bool ready = false;
+    if (USB_Is_Rx_Healthy())
+    {
+        const auto *hcdc = static_cast<const USBD_CDC_HandleTypeDef *>(hUsbDeviceHS.pClassData);
+        ready = (hcdc != nullptr && hcdc->TxState == 0U);
+    }
+    __set_PRIMASK(primask);
+    return ready;
+}
+
+uint32_t USB_Get_Rx_Epoch(void)
+{
+    return USB0_Manage_Object.Rx_Epoch;
 }
 
 /**
@@ -59,38 +89,41 @@ uint8_t USB_Transmit_Data(uint8_t *Data, uint16_t Length)
 }
 
 /**
- * @brief 自己写的USB通信下一轮接收开启前回调函数, 非HAL库回调函数
+ * @brief USB CDC OUT 端点接收回调（由 usbd_cdc_if.c 调用）
  *
+ * @param Buf 本次接收缓冲区
  * @param Size 接收数据长度
  */
-void USB_ReceiveCallback(uint16_t Size)
+void USB_ReceiveCallback(uint8_t *Buf, uint16_t Size)
 {
-    if (!init_finished)
+    if (init_finished && USB0_Manage_Object.Callback_Function != nullptr && Buf != nullptr && Size > 0U)
     {
-        USBD_CDC_SetRxBuffer(&hUsbDeviceHS, USB0_Manage_Object.Rx_Buffer_Active);
-        USBD_CDC_ReceivePacket(&hUsbDeviceHS);
-        return;
+        USB0_Manage_Object.Rx_Buffer_Ready = Buf;
+        USB0_Manage_Object.Rx_Time_Stamp = SYS_Timestamp.Get_Current_Timestamp();
+        USB0_Manage_Object.Callback_Function(Buf, Size);
     }
 
-    // 自设双缓冲USB
-    USB0_Manage_Object.Rx_Buffer_Ready = USB0_Manage_Object.Rx_Buffer_Active;
-    if (USB0_Manage_Object.Rx_Buffer_Active == USB0_Manage_Object.Rx_Buffer_0)
-    {
-        USB0_Manage_Object.Rx_Buffer_Active = USB0_Manage_Object.Rx_Buffer_1;
-    }
-    else
-    {
-        USB0_Manage_Object.Rx_Buffer_Active = USB0_Manage_Object.Rx_Buffer_0;
-    }
-
-    USB0_Manage_Object.Rx_Time_Stamp = SYS_Timestamp.Get_Current_Timestamp();
-
-    USBD_CDC_SetRxBuffer(&hUsbDeviceHS, USB0_Manage_Object.Rx_Buffer_Active);
+    // 回调消费完成后再重装 OUT 端点；此前 USB 硬件自动 NAK，保证缓冲区独占且拔插重枚举不丢同步。
+    USBD_CDC_SetRxBuffer(&hUsbDeviceHS, UserRxBufferHS);
     USBD_CDC_ReceivePacket(&hUsbDeviceHS);
+}
 
-    if (USB0_Manage_Object.Callback_Function != nullptr)
+void USB_TxCpltCallback(void)
+{
+    if (USB0_Manage_Object.Tx_Callback_Function != nullptr)
     {
-        USB0_Manage_Object.Callback_Function(USB0_Manage_Object.Rx_Buffer_Ready, Size);
+        USB0_Manage_Object.Tx_Callback_Function(true);
+    }
+}
+
+void USB_LinkStateCallback(uint8_t Configured)
+{
+    const bool now_configured = (Configured != 0U);
+    USB0_Manage_Object.Link_Configured = now_configured;
+    USB0_Manage_Object.Rx_Epoch = USB0_Manage_Object.Rx_Epoch + 1U;
+    if (!now_configured && USB0_Manage_Object.Tx_Callback_Function != nullptr)
+    {
+        USB0_Manage_Object.Tx_Callback_Function(false);
     }
 }
 
