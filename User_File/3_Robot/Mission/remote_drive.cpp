@@ -9,8 +9,6 @@ constexpr int Stick_Center = 1000;
 constexpr float Stick_Dead_Zone = 0.05f;
 constexpr float Max_Linear_Mps = 0.15f;
 constexpr float Max_Angular_Rad_S = 0.60f;
-constexpr uint16_t Stop_Threshold = 600U;
-constexpr uint16_t Mission_Threshold = 1400U;
 
 float Normalize_Stick(uint16_t raw, float half_range)
 {
@@ -24,7 +22,7 @@ bool Class_Remote_Drive::Update(const Struct_Sbus_Input &input, bool manual_allo
                                 bool drive_healthy, bool can_enable, bool stop_pressed,
                                 Struct_Mission_Output &command)
 {
-    const bool remote_selected = manual_allowed && input.valid && input.left_switch < Mission_Threshold;
+    const bool remote_selected = manual_allowed && input.valid && input.left_switch < Switch_High_Threshold;
     if (Current == State::Mission && !remote_selected)
     {
         return false;
@@ -48,7 +46,8 @@ bool Class_Remote_Drive::Update(const Struct_Sbus_Input &input, bool manual_allo
         return true;  // 交还底盘的这一轮仍执行停车，任务需等待新的按键事件。
     }
 
-    if (input.left_switch < Stop_Threshold)
+    const bool low = input.left_switch < Switch_Low_Threshold;
+    if (low && !Is_Manual())
     {
         Current = State::Awaiting_Neutral;
         return true;
@@ -60,11 +59,11 @@ bool Class_Remote_Drive::Update(const Struct_Sbus_Input &input, bool manual_allo
         return true;
     }
 
-    const float forward = Normalize_Stick(input.right_stick_y, 400.0f);  // CH2 实测 600～1400。
-    const float right = Normalize_Stick(input.right_stick_x, 400.0f);    // CH1 实测 600～1400。
+    const float forward = Normalize_Stick(input.left_stick_y, 800.0f);  // CH3 左摇杆上下，实测 200～1800。
+    const float right = Normalize_Stick(input.left_stick_x, 400.0f);    // CH4 左摇杆左右，实测 600～1400。
     const bool centered = forward == 0.0f && right == 0.0f;
     // 低档已确认时，中档可以继续等待车停稳和摇杆回中。
-    if (Current == State::Awaiting_Neutral && can_enable && centered)
+    if (Current == State::Awaiting_Neutral && !low && can_enable && centered)
     {
         Current = State::Manual;
     }

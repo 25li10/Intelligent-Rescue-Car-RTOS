@@ -25,6 +25,7 @@ struct Struct_Chassis_Config
     float stall_torque_ratio = 0.78f;
     float stall_speed_rad_s = 0.35f;
     uint32_t stall_duration_ms = 600U;
+    float remote_wheel_ramp_rad_s2 = 0.0f;
 };
 
 // Tracked differential chassis controller built on per-wheel LADRC loops.
@@ -53,7 +54,8 @@ public:
 
     std::array<float, 2> Update(const std::array<float, 2> &angle,
                                 const std::array<float, 2> &speed,
-                                float heading_rad, float yaw_rate_rad_s, uint32_t now_ms);
+                                float heading_rad, float yaw_rate_rad_s, uint32_t now_ms,
+                                bool remote_velocity = false);
 
     Enum_Chassis_Mode Get_Mode() const { return Mode; }
     bool Is_Active() const { return Mode != CHASSIS_MODE_IDLE; }
@@ -68,7 +70,7 @@ private:
     bool Config_Valid() const;
     void Prepare_Active_Mode(const std::array<float, 2> &measured_speed, Enum_Chassis_Mode next_mode);
     std::array<float, 2> Mix_Wheel_Speeds(float linear_mps, float angular_rad_s) const;
-    void Ramp_Wheel_Targets(const std::array<float, 2> &desired_rad_s);
+    void Ramp_Wheel_Targets(const std::array<float, 2> &desired_rad_s, bool remote_velocity = false);
     void Update_Stall_Detector(const std::array<float, 2> &speed, const std::array<float, 2> &torque);
 
     const Struct_Chassis_Config Config;

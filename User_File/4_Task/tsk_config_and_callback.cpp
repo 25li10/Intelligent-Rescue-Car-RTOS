@@ -92,22 +92,37 @@ static const Struct_Chassis_Config Chassis_Drive_Config = {
     0.78f,
     0.35f,
     600U,
+    120.0f * BASIC_MATH_RPM_TO_RADPS,  // 手动驾驶轮速指令爬升率。
 };
 static Class_Chassis_Drive Chassis_Drive(Chassis_Drive_Config, 40.0f, 40.0f);
 
 // 两个 50 Hz 三线 PWM 舵机参数（上车前须台架标定 endpoints，禁止顶机械限位）：
 // - Gate_Servo  : PE9 / TIM1_CH1 (右侧可动倒L杆：抬起开框 / 放下闭框)
 // - Pitch_Servo : PA0 / TIM2_CH1 (MaixCAM 单轴俯仰：抬头远视 / 低头近视)
-static constexpr uint16_t Gate_Open_Us = 1200U;  // 300° 舵机：抬起 105°，相对平放减小 45°。
-static constexpr uint16_t Gate_Closed_Us = 1500U;  // 平放 150°。
-static constexpr uint16_t Pitch_Far_Us = 1500U;
-static constexpr uint16_t Pitch_Near_Us = 1950U;
-static const Struct_Servo_Config Gate_Servo_Config = {900U, 2100U, Gate_Open_Us, 2000.0f, 120U};
-static const Struct_Servo_Config Pitch_Servo_Config = {900U, 2100U, Pitch_Far_Us, 1800.0f, 150U};
+static constexpr uint16_t Servo_Min_Us = 900U;
+static constexpr uint16_t Servo_Max_Us = 2100U;
+
+static constexpr uint16_t Remote_Knob_Pulse_Us(uint16_t value)
+{
+    constexpr uint32_t knob_min = 200U, knob_max = 1800U;
+    constexpr uint32_t knob_range = knob_max - knob_min;
+    constexpr uint32_t pulse_range = Servo_Max_Us - Servo_Min_Us;
+    const uint32_t offset = std::clamp<uint32_t>(value, knob_min, knob_max) - knob_min;
+    return static_cast<uint16_t>(Servo_Min_Us + (pulse_range * offset + knob_range / 2U) / knob_range);
+}
+
+static constexpr uint16_t Gate_Open_Us = Remote_Knob_Pulse_Us(1587U);   // CH7 抬杆。
+static constexpr uint16_t Gate_Closed_Us = Remote_Knob_Pulse_Us(1017U);  // CH7 前杆水平。
+static constexpr uint16_t Pitch_Far_Us = Remote_Knob_Pulse_Us(964U);     // CH8 平视。
+static constexpr uint16_t Pitch_Near_Us = Remote_Knob_Pulse_Us(326U);    // CH8 俯视。
+static constexpr uint16_t Pitch_Mid_Us = Remote_Knob_Pulse_Us(517U);     // CH8 中间位置。
+static const Struct_Servo_Config Gate_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Gate_Open_Us, 2000.0f, 120U};
+static const Struct_Servo_Config Pitch_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Pitch_Far_Us, 1800.0f, 150U};
 static Class_PWM_Servo Gate_Servo;
 static Class_PWM_Servo Pitch_Servo;
 static bool Servos_Started = false;
 static bool Servos_Fault_Latched = false;
+
 
 static Class_Rescue_Mission Rescue_Mission;
 static Class_Remote_Drive Remote_Drive;
@@ -920,7 +935,8 @@ static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx
             Remote_Drive.Disarm();
             Chassis_Drive.Emergency_Stop();
         }
-        ctx.torque = Chassis_Drive.Update(snap.angle, snap.speed, snap.heading, snap.yaw_rate, snap.now_ms);
+        ctx.torque = Chassis_Drive.Update(snap.angle, snap.speed, snap.heading, snap.yaw_rate, snap.now_ms,
+                                          remote_selected);
     }
 
     for (uint8_t i = 0; i < 2; ++i)
@@ -930,21 +946,11 @@ static void Drive_Compute_Chassis_Torque_Locked(Struct_Drive_Commit_Context &ctx
     }
 }
 
-static uint16_t Remote_Pitch_Pulse_Us(uint16_t value)
+static uint16_t Remote_Pitch_Switch_Us(uint16_t value)
 {
-    // CH3 仅调节脉宽，视觉近视和远视位置需独立标定。
-    constexpr uint32_t stick_min = 200U, stick_max = 1800U;
-    constexpr uint32_t pulse_min = 1500U, pulse_max = 1950U;
-    constexpr uint32_t range = stick_max - stick_min;
-    const uint32_t offset = std::clamp<uint32_t>(value, stick_min, stick_max) - stick_min;
-    return static_cast<uint16_t>(pulse_min + ((pulse_max - pulse_min) * offset + range / 2U) / range);
-}
-
-static uint16_t Remote_Gate_Pulse_Us(uint16_t value)
-{
-    if (value < 600U) { return Gate_Closed_Us; }
-    if (value < 1400U) { return (Gate_Open_Us + Gate_Closed_Us) / 2U; }
-    return Gate_Open_Us;
+    if (value < Class_Remote_Drive::Switch_Low_Threshold) { return Pitch_Near_Us; }
+    if (value < Class_Remote_Drive::Switch_High_Threshold) { return Pitch_Mid_Us; }
+    return Pitch_Far_Us;
 }
 
 static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context &ctx)
@@ -1012,11 +1018,12 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
 
     if (ctx.servos_ready_commit)
     {
-        const bool manual = remote_selected && Remote_Drive.Is_Manual();
-        Gate_Servo.Set_Target_Us(manual ? Remote_Gate_Pulse_Us(remote_input.right_switch)
-                                       : (ctx.cmd.gate_closed ? Gate_Closed_Us : Gate_Open_Us));
-        Pitch_Servo.Set_Target_Us(manual ? Remote_Pitch_Pulse_Us(remote_input.left_stick_y)
-                                        : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us));
+        const bool remote_actuators = remote_selected && Remote_Drive.Has_Actuator_Control();
+        const bool gate_closed = remote_actuators ? remote_input.left_switch < Class_Remote_Drive::Switch_Low_Threshold
+                                                  : ctx.cmd.gate_closed;
+        Gate_Servo.Set_Target_Us(gate_closed ? Gate_Closed_Us : Gate_Open_Us);
+        Pitch_Servo.Set_Target_Us(remote_actuators ? Remote_Pitch_Switch_Us(remote_input.right_switch)
+                                                   : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us));
         Gate_Servo.Update_1ms();
         Pitch_Servo.Update_1ms();
     }

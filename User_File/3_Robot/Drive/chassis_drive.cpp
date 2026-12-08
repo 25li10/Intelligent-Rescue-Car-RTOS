@@ -19,6 +19,7 @@ bool Class_Chassis_Drive::Config_Valid() const
            std::isfinite(Config.track_width_m) && Config.track_width_m > 0.0f &&
            std::isfinite(Config.max_wheel_rad_s) && Config.max_wheel_rad_s > 0.0f &&
            std::isfinite(Config.wheel_ramp_rad_s2) && Config.wheel_ramp_rad_s2 > 0.0f &&
+           std::isfinite(Config.remote_wheel_ramp_rad_s2) && Config.remote_wheel_ramp_rad_s2 >= 0.0f &&
            std::isfinite(Config.torque_limit_nm) && Config.torque_limit_nm > 0.0f &&
            std::isfinite(Config.stall_torque_ratio) && Config.stall_torque_ratio > 0.0f &&
            std::isfinite(Config.stall_speed_rad_s) && Config.stall_speed_rad_s >= 0.0f &&
@@ -64,9 +65,11 @@ std::array<float, 2> Class_Chassis_Drive::Mix_Wheel_Speeds(float linear_mps, flo
     return {right_rad_s, left_rad_s};
 }
 
-void Class_Chassis_Drive::Ramp_Wheel_Targets(const std::array<float, 2> &desired_rad_s)
+void Class_Chassis_Drive::Ramp_Wheel_Targets(const std::array<float, 2> &desired_rad_s, bool remote_velocity)
 {
-    const float max_step = Config.wheel_ramp_rad_s2 * Chassis_Control_Period_S;
+    const float ramp = remote_velocity && Config.remote_wheel_ramp_rad_s2 > 0.0f
+                           ? Config.remote_wheel_ramp_rad_s2 : Config.wheel_ramp_rad_s2;
+    const float max_step = ramp * Chassis_Control_Period_S;
     for (uint8_t i = 0; i < 2; ++i)
     {
         const float clamped = std::clamp(desired_rad_s[i], -Config.max_wheel_rad_s, Config.max_wheel_rad_s);
@@ -249,7 +252,8 @@ float Class_Chassis_Drive::Get_Angular_Speed_Rad_S(const std::array<float, 2> &s
 
 std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &angle,
                                                  const std::array<float, 2> &speed,
-                                                 float heading_rad, float yaw_rate_rad_s, uint32_t now_ms)
+                                                 float heading_rad, float yaw_rate_rad_s, uint32_t now_ms,
+                                                 bool remote_velocity)
 {
     if (Mode == CHASSIS_MODE_IDLE)
     {
@@ -271,7 +275,7 @@ std::array<float, 2> Class_Chassis_Drive::Update(const std::array<float, 2> &ang
         // Light gyro damping reduces yaw oscillation on tracked skid-steer turns.
         const float damped_omega = Cmd_Angular_Rad_S + 0.15f * (Cmd_Angular_Rad_S - yaw_rate_rad_s);
         desired_wheels = Mix_Wheel_Speeds(Cmd_Linear_Mps, damped_omega);
-        Ramp_Wheel_Targets(desired_wheels);
+        Ramp_Wheel_Targets(desired_wheels, remote_velocity);
     }
     else if (Mode == CHASSIS_MODE_DISTANCE)
     {
