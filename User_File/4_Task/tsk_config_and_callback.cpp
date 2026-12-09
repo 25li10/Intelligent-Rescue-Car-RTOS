@@ -98,12 +98,12 @@ static Class_Chassis_Drive Chassis_Drive(Chassis_Drive_Config, 40.0f, 40.0f);
 // 两个 50 Hz 三线 PWM 舵机参数（上车前须台架标定 endpoints，禁止顶机械限位）：
 // - Gate_Servo  : PE9 / TIM1_CH1 (右侧可动倒L杆：抬起开框 / 放下闭框)
 // - Pitch_Servo : PA0 / TIM2_CH1 (MaixCAM 单轴俯仰：抬头远视 / 低头近视)
-static constexpr uint16_t Gate_Open_Us = 1200U;  // 300° 舵机：抬起 105°，相对平放减小 45°。
+static constexpr uint16_t Gate_Open_Us = 1800U;    // 实车确认：从平放向上抬 45°。
 static constexpr uint16_t Gate_Closed_Us = 1500U;  // 平放 150°。
 static constexpr uint16_t Pitch_Far_Us = 1500U;
-static constexpr uint16_t Pitch_Near_Us = 1950U;
-static const Struct_Servo_Config Gate_Servo_Config = {900U, 2100U, Gate_Open_Us, 2000.0f, 120U};
-static const Struct_Servo_Config Pitch_Servo_Config = {900U, 2100U, Pitch_Far_Us, 1800.0f, 150U};
+static constexpr uint16_t Pitch_Near_Us = 1050U;   // 实车确认低头需要减小脉宽。
+static const Struct_Servo_Config Gate_Servo_Config = {900U, 2100U, Gate_Open_Us, 500.0f, 120U};
+static const Struct_Servo_Config Pitch_Servo_Config = {900U, 2100U, Pitch_Far_Us, 500.0f, 150U};
 static Class_PWM_Servo Gate_Servo;
 static Class_PWM_Servo Pitch_Servo;
 static bool Servos_Started = false;
@@ -934,10 +934,9 @@ static uint16_t Remote_Pitch_Pulse_Us(uint16_t value)
 {
     // CH3 仅调节脉宽，视觉近视和远视位置需独立标定。
     constexpr uint32_t stick_min = 200U, stick_max = 1800U;
-    constexpr uint32_t pulse_min = 1500U, pulse_max = 1950U;
     constexpr uint32_t range = stick_max - stick_min;
     const uint32_t offset = std::clamp<uint32_t>(value, stick_min, stick_max) - stick_min;
-    return static_cast<uint16_t>(pulse_min + ((pulse_max - pulse_min) * offset + range / 2U) / range);
+    return static_cast<uint16_t>((Pitch_Far_Us * (range - offset) + Pitch_Near_Us * offset + range / 2U) / range);
 }
 
 static uint16_t Remote_Gate_Pulse_Us(uint16_t value)
