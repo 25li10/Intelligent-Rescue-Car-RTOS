@@ -61,7 +61,7 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 
 1. 在 MaixCAM 触屏点击 `MODE` 切换至 `BENCH 1M`（`RESCUE_MODE_BENCH_STRAIGHT`），**不要按 `PA15`**。
 2. 点击 `GATE` 与 `PITCH` 按钮，分别切换右侧倒 L 杆的 `OPEN / CLOSED` 与俯仰舵机的 `FAR / NEAR` 端点，观察舵机转向、行程与排针 5 V 压降。
-3. 装上连杆后用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L101)。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒。
+3. 装上连杆后检查两端不会顶死。用 CH7、CH8 调到目标位置，确认行程后将读数填入 [舵机标定参数](../User_File/4_Task/tsk_config_and_callback.cpp#L102-L123)（自动任务、MaixCAM 台架切换与遥控共用端点）。程序将 `200–1800` 线性映射到 `900–2100 µs`，并四舍五入到整数微秒；两路软件脉宽限位为 `[900, 2100] µs`。
 
 | 舵机位置 | 实测遥控读数 | 目标脉宽 |
 |---|---:|---:|
@@ -70,6 +70,8 @@ openocd -f openocd.cfg -c "program build/verify/dm02_test.elf.elf verify reset e
 | 相机平视（`FAR`） | 直接标定 | `1300 µs` |
 | 相机俯视（`NEAR`） | 直接标定 | `900 µs` |
 | 相机中间位置 | CH8 `517` | `1138 µs` |
+
+首次输出 PWM 时没有实际轴角反馈，断电后若位置被动改变，上电回到初始位的速度由舵机自身决定。
 
 #### SBUS 手动调节
 

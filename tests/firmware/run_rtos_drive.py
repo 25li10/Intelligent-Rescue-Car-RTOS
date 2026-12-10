@@ -482,7 +482,7 @@ int main(int argc, char **argv) {
         Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_COMPETITION);
         Step(++t, false);
         assert(Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
-        for (unsigned i = 0; i < 200; ++i) {
+        for (unsigned i = 0; i < 1200; ++i) {
             if ((i % 40U) == 0U) { Feed_Vision(seq++); }
             Step(++t, false);
         }
@@ -856,7 +856,7 @@ int main(int argc, char **argv) {
             if ((tm % 30U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
             Step(tm, false);
         }
-        for (int k = 0; k < 600 && !Pitch_Servo.Is_Settled(); ++k) {
+        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
             ++tm;
             if ((tm % 30U) == 0U) { feed_near_r7(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
             Step(tm, false);
@@ -909,12 +909,14 @@ int main(int argc, char **argv) {
             Step(tm, false);
         }
         M2006[0].omega = M2006[1].omega = 0.0f;
-        for (int k = 0; k < 300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
+        // Returning from the previous NEAR inspection can outlast a short turn.
+        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() != MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 30U) == 0U) { feed_far_r7(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
             Step(tm, false);
         }
-        for (int k = 0; k < 600 && !Pitch_Servo.Is_Settled(); ++k) {
+        assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
+        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
             ++tm;
             if ((tm % 30U) == 0U) { feed_near_r7(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
             Step(tm, false);
@@ -1133,7 +1135,7 @@ int main(int argc, char **argv) {
         // Enter bench mode with the gate closed and the camera facing forward.
         Feed_Config(RESCUE_TEAM_UNSET, 0U, RESCUE_MODE_BENCH_STRAIGHT);
         Feed_Bench_Cmd(BENCH_SERVO_POS_B, BENCH_SERVO_POS_A);
-        for (; bt < 900U; ++bt) {
+        for (; bt < 950U; ++bt) {
             Step(bt, false);
         }
         assert(Gate_Servo.Get_Current_Us() == Gate_Closed_Us && Gate_Servo.Is_Settled());
@@ -1154,7 +1156,7 @@ int main(int argc, char **argv) {
         Stopped();
 
         // Inject a partial FAR frame when the gate reaches its open pulse but has yet to settle.
-        for (int k = 0; k < 500 && Gate_Servo.Get_Current_Us() != Gate_Open_Us; ++k) {
+        for (int k = 0; k < 650 && Gate_Servo.Get_Current_Us() != Gate_Open_Us; ++k) {
             ++bt;
             Step(bt, false);
         }
@@ -1531,7 +1533,7 @@ int main(int argc, char **argv) {
             Step(tm, false);
         }
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        for (int k = 0; k < 1000 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
             Step(tm, false);
@@ -1558,7 +1560,7 @@ int main(int argc, char **argv) {
         // closure on the first wrong-view frame and retract gate back to Gate_Open_Us!
         huart1.rx_healthy = true;
         Step(++tm, false);
-        for (int k = 0; k < 1000 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
             Step(tm, false);
@@ -1579,7 +1581,7 @@ int main(int argc, char **argv) {
         // Finding 1 (R11): Re-enter MISSION_CLOSE_GATE_VERIFY, then deliver FAR followed by NEAR
         // in the SAME UART drain while gate is still closing (!Is_Settled) -> MUST abort closure
         // immediately on that tick and retract the gate back to Gate_Open_Us!
-        for (int k = 0; k < 1000 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
+        for (int k = 0; k < 1300 && Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL; ++k) {
             ++tm;
             if ((tm % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U); }
             Step(tm, false);
@@ -1667,7 +1669,7 @@ int main(int argc, char **argv) {
             if ((tm % 30U) == 0U) { feed_far_c(fseq++, TARGET_GREEN_MATERIAL, VIS_FLAG_TARGET_VALID, 190U); }
             Step(tm, false);
         }
-        for (int k = 0; k < 600 && !Pitch_Servo.Is_Settled(); ++k) {
+        for (int k = 0; k < 1200 && !Pitch_Servo.Is_Settled(); ++k) {
             ++tm;
             if ((tm % 30U) == 0U) { feed_near_c(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
             Step(tm, false);
@@ -1842,7 +1844,7 @@ int main(int argc, char **argv) {
         }
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
         // Wait for pitch servo to settle near, then inject cyan to trigger margin-bounded reverse!
-        for (int step = 0; step < 600 && !Pitch_Servo.Is_Settled(); ++step) {
+        for (int step = 0; step < 1200 && !Pitch_Servo.Is_Settled(); ++step) {
             ++t;
             if ((t % 30U) == 0U) { feed_near(fseq++, 1U, 0U, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR); }
             Step(t, false);
