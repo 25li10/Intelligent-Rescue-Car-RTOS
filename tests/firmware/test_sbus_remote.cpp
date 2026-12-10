@@ -80,7 +80,9 @@ void Test_Remote()
     Struct_Mission_Output cmd{};
     input.valid = true;
     input.left_switch = 1000;
-    input.right_stick_x = input.right_stick_y = 1000;
+    input.left_stick_x = input.left_stick_y = 1000;
+    input.right_stick_x = 600;
+    input.right_stick_y = 1400;
     const auto step = [&](bool bench = true, bool healthy = true, bool stopped = true, bool key = false) {
         cmd = {};
         return drive.Update(input, bench, healthy, stopped, key, cmd);
@@ -89,19 +91,27 @@ void Test_Remote()
     assert(!step(false));
     assert(step() && !drive.Is_Manual());
     input.left_switch = 200;
-    assert(step());
+    assert(step() && drive.Has_Actuator_Control() && !drive.Is_Manual());
     input.left_switch = 1000;
-    input.right_stick_y = 1400;
+    input.left_stick_y = 1800;
     assert(step() && !drive.Is_Manual());
-    input.right_stick_y = 1010;
+    input.left_stick_y = 1010;
     assert(step() && drive.Is_Manual() && cmd.drive_action == DRIVE_ACTION_SOFT_STOP);
-    input.right_stick_x = 1400;
-    input.right_stick_y = 600;
+    input.left_stick_x = 1400;
+    input.left_stick_y = 200;
     assert(step() && cmd.drive_action == DRIVE_ACTION_VELOCITY);
     assert(cmd.linear_mps == -0.15f && cmd.angular_rad_s == -0.60f);
+    input.left_stick_x = 600;
+    input.left_stick_y = 1800;
+    assert(step() && cmd.drive_action == DRIVE_ACTION_VELOCITY);
+    assert(cmd.linear_mps == 0.15f && cmd.angular_rad_s == 0.60f);
+
+    input.left_switch = 200;
+    assert(step() && drive.Is_Manual() && cmd.drive_action == DRIVE_ACTION_VELOCITY);
+    input.left_switch = 1000;
 
     input.valid = false;
-    assert(step(true, true, false) && !drive.Is_Manual() && cmd.drive_action == DRIVE_ACTION_SOFT_STOP);
+    assert(step(true, true, false) && !drive.Has_Actuator_Control() && cmd.drive_action == DRIVE_ACTION_SOFT_STOP);
     assert(step() && !step());
     assert(!step(false));
     input.valid = true;
@@ -109,7 +119,7 @@ void Test_Remote()
     input.left_switch = 200;
     assert(step());
     input.left_switch = 1000;
-    input.right_stick_x = input.right_stick_y = 1000;
+    input.left_stick_x = input.left_stick_y = 1000;
     assert(step() && drive.Is_Manual());
     assert(step(true, true, true, true) && !drive.Is_Manual());
     assert(step() && !drive.Is_Manual());

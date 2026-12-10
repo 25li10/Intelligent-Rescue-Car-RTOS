@@ -47,12 +47,12 @@ enum Enum_Corral_Verdict : uint8_t
 struct Struct_Mission_Config
 {
     uint32_t match_duration_ms = 180000U;      // 3-minute competition round
-    uint32_t vision_timeout_ms = 300U;         // Vision freshness window
-    uint32_t vision_abort_ms = 4000U;          // Sustained vision outage -> fault stop (< 15 s DQ)
+    uint32_t vision_timeout_ms = 800U;         // Vision freshness window
+    uint32_t vision_abort_ms = 10000U;         // Sustained vision outage -> fault stop
     uint32_t camera_restart_resync_ms = 1000U; // Outage before considering a delayed startup sequence
-    uint32_t heartbeat_timeout_ms = 1000U;     // Link liveness window (never refreshes vision)
-    uint32_t visual_stall_ms = 800U;           // Track-slip visual stall window (< 15 s DQ)
-    uint32_t progress_watchdog_ms = 10000U;    // Cumulative no-progress fault limit (< 15 s DQ)
+    uint32_t heartbeat_timeout_ms = 1500U;     // Link liveness window (never refreshes vision)
+    uint32_t visual_stall_ms = 800U;           // Unused when visual slip escape is disabled
+    uint32_t progress_watchdog_ms = 10000U;    // Unused when progress fault-lock is disabled
     uint8_t max_consecutive_escapes = 3U;      // Bounded escape attempts before latching fault
     uint32_t inspect_timeout_ms = 2500U;
     uint32_t drop_verify_timeout_ms = 2500U;
@@ -63,19 +63,34 @@ struct Struct_Mission_Config
     float approach_max_speed_mps = 0.10f;
     float approach_min_speed_mps = 0.035f;
     float search_omega_rad_s = 0.45f;
-    float align_kp_omega = 1.6f;
-    float align_max_omega_rad_s = 0.70f;
-    uint16_t target_capture_dist_mm = 210U;
-    uint16_t home_drop_dist_mm = 230U;
+    float align_kp_omega = 1.25f;
+    float align_min_omega_rad_s = 0.05f;       // Gentle floor above deadband to avoid bang-bang oscillation
+    float align_max_omega_rad_s = 0.55f;
+    float align_deadband_rad = 0.07f;          // ~4 deg center deadband to absorb camera/YOLO latency
+    float approach_forward_err_rad = 0.18f;    // ~10 deg cone: center target first, then advance while tracking
+    uint32_t target_lost_hold_ms = 500U;       // Hold lock across brief YOLO/LAB dropouts before re-searching
+    float target_yaw_sign = 1.0f;              // +1: left-positive bearing -> +omega CCW; flip to -1 if mirrored
+    uint16_t pitch_track_init_us = 1300U;      // Starting pitch when entering dynamic vertical tracking
+    uint16_t pitch_track_min_us = 1150U;       // Lowest allowed pitch while tracking with gate open
+    uint16_t pitch_track_max_us = 1550U;       // Highest allowed pitch while tracking with gate open
+    float pitch_target_bottom_y = 130.0f;      // Desired block bottom_y in 224-px frame (keeps block centered)
+    float pitch_deadband_px = 18.0f;           // Vertical center deadband (+/-18 px) to prevent nodding
+    float pitch_kp_us_per_px = 0.45f;          // Smooth per-frame pitch step gain
+    float pitch_max_step_us = 18.0f;           // Max pitch change per vision frame (~360 us/s at 20 Hz)
+    float pitch_track_sign = 1.0f;             // +1: target above center -> increase pulse (tilt up)
+    uint16_t target_capture_dist_mm = 175U;
+    float capture_creep_distance_m = 0.08f;    // Extra forward creep (8 cm) after target hits bottom edge before closing gate
+    float capture_creep_speed_mps = 0.07f;
+    uint16_t home_drop_dist_mm = 190U;
 
     float min_proven_reverse_m = 0.06f;        // Minimum proven swept corridor before reverse is authorized
     float reverse_stop_margin_m = 0.04f;       // Reserved stopping buffer behind authorized reverse distance
     float max_proven_reverse_m = 0.26f;        // Maximum tracked forward swept corridor
     float separate_backout_m = -0.18f;
     float separate_turn_rad = 0.45f;
-    float drop_push_distance_m = 0.16f;
-    float drop_push_speed_mps = 0.07f;
-    float drop_backout_distance_m = -0.24f;
+    float drop_push_distance_m = 0.34f;
+    float drop_push_speed_mps = 0.11f;
+    float drop_backout_distance_m = -0.30f;
     float drop_backout_speed_mps = 0.09f;
     float escape_backout_m = -0.14f;
     float escape_turn_rad = 0.785398f;         // 45 deg alternating escape turn
@@ -113,6 +128,8 @@ struct Struct_Mission_Output
     uint32_t motion_timeout_ms = 0U;
     bool gate_closed = false;
     bool camera_near = false;
+    bool pitch_track_active = false;
+    uint16_t pitch_track_us = 1300U;
     bool launch_rejected_cue = false;
 };
 
@@ -148,6 +165,8 @@ public:
     bool Is_Carrying_Casualty() const { return Cargo_Is_Casualty; }
     bool Is_Gate_Closed_Cmd() const { return Gate_Closed_Cmd; }
     bool Is_Camera_Near_Cmd() const { return Camera_Near_Cmd; }
+    bool Is_Pitch_Track_Active() const { return Pitch_Track_Active; }
+    uint16_t Get_Pitch_Track_Us() const { return Pitch_Track_Target_Us; }
     bool Is_Drop_Pushing() const { return State == MISSION_DROP_OPEN_AND_PUSH && Sub_Phase == 2U; }
     bool Is_Standstill_Gate_Pending_Boundary() const { return Require_Standstill_Gate && Standstill_Boundary_Pending; }
     uint8_t Get_Pre_Match_Settle_Gen() const { return Pre_Match_Settle_Gen; }
@@ -237,6 +256,13 @@ private:
     uint8_t Confirm_Count = 0U;
     uint32_t Visual_Stall_Counter_Ms = 0U;
     float Escape_Sign = 1.0f;
+    uint32_t Last_Target_Seen_Ms = 0U;
+    float Last_Target_Err_Rad = 0.0f;
+    bool Has_Last_Target_Err = false;
+    bool Pitch_Track_Active = false;
+    float Pitch_Track_Us = 1300.0f;
+    uint16_t Pitch_Track_Target_Us = 1300U;
+    uint32_t Last_Pitch_Track_Accept_Id = 0U;
 
     // Recovery budget & cumulative progress watchdog (< 15 s DQ limit).
     uint8_t Consecutive_Escapes = 0U;

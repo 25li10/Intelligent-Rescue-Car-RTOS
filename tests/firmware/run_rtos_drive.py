@@ -416,30 +416,49 @@ int main(int argc, char **argv) {
         Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_BENCH_STRAIGHT);
         sbus_input.valid = true;
         sbus_input.left_switch = 200U;
-        sbus_input.right_stick_x = sbus_input.right_stick_y = 1000U;
-        sbus_input.left_stick_y = 1800U;
+        sbus_input.left_stick_x = sbus_input.left_stick_y = 1000U;
         sbus_input.right_switch = 200U;
         Step(++t, false);
         assert(!Remote_Drive.Is_Manual());
+        Stopped();
+        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 900U);
         sbus_input.left_switch = 1000U;
+        sbus_input.right_switch = 1000U;
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
         Stopped();
-        assert(Gate_Servo.Get_Target_Us() == 1500U && Pitch_Servo.Get_Target_Us() == 1950U);
-        sbus_input.right_switch = 1000U;
-        sbus_input.left_stick_y = 1000U;
-        sbus_input.right_stick_y = 1400U;
-        Step(++t, false);
-        assert(Gate_Servo.Get_Target_Us() == 1350U && Pitch_Servo.Get_Target_Us() == 1725U);
-        assert(M2006[0].torque < 0 && M2006[1].torque > 0);
-
-        sbus_input.right_stick_y = 1000U;
-        sbus_input.right_stick_x = 1400U;
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1138U);
         sbus_input.right_switch = 1800U;
-        sbus_input.left_stick_y = 200U;
+        sbus_input.left_stick_y = 1800U;
+        Step(++t, false);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        // Full-stick first tick produces the torque from the 120 rpm/s ramp.
+        assert(M2006[0].torque < -0.0015f && M2006[1].torque > 0.0015f);
+
+        sbus_input.left_stick_y = 1000U;
+        sbus_input.left_stick_x = 1400U;
+        sbus_input.left_switch = 200U;
+        sbus_input.right_switch = 200U;
         for (unsigned i = 0; i < 10; ++i) { Step(++t, false); }
-        assert(Gate_Servo.Get_Target_Us() == 1200U && Pitch_Servo.Get_Target_Us() == 1500U);
+        assert(Remote_Drive.Is_Manual());
+        assert(Gate_Servo.Get_Target_Us() == 1513U && Pitch_Servo.Get_Target_Us() == 900U);
         assert(M2006[0].torque > 0 && M2006[1].torque > 0);
+
+        sbus_input.left_switch = 1800U;
+        Step(++t, false);
+        assert(!Remote_Drive.Is_Manual() && Chassis_Drive.Get_Mode() == CHASSIS_MODE_STOPPING);
+        assert(Gate_Servo.Get_Target_Us() == 2100U && Pitch_Servo.Get_Target_Us() == 1300U);
+        for (unsigned i = 0; i < 100; ++i) { Step(++t, false); }
+        Stopped();
+
+        sbus_input.left_stick_x = 1000U;
+        sbus_input.left_switch = 200U;
+        Step(++t, false);
+        sbus_input.left_switch = 1000U;
+        Step(++t, false);
+        assert(Remote_Drive.Is_Manual());
+        sbus_input.left_stick_x = 1400U;
+        Step(++t, false);
 
         sbus_input.valid = false;
         Step(++t, false);
@@ -452,12 +471,12 @@ int main(int argc, char **argv) {
         Stopped();
 
         sbus_input.left_switch = 200U;
-        sbus_input.right_stick_x = 1000U;
+        sbus_input.left_stick_x = 1000U;
         Step(++t, false);
         sbus_input.left_switch = 1000U;
         Step(++t, false);
         assert(Remote_Drive.Is_Manual());
-        sbus_input.right_stick_y = 1400U;
+        sbus_input.left_stick_y = 1800U;
         Step(++t, false);
         sbus_input.valid = false;
         Feed_Config(RESCUE_TEAM_BLUE, 2U, RESCUE_MODE_COMPETITION);
@@ -1111,7 +1130,7 @@ int main(int argc, char **argv) {
         const uint16_t gen1_mask = static_cast<uint16_t>(Telemetry_Snapshot.status_flags & TEL_FLAG_PRE_MATCH_GEN_MASK);
         assert(gen1_mask == (1U << TEL_FLAG_PRE_MATCH_GEN_SHIFT));
 
-        // Enter bench mode, close gate & pitch FAR (both 1500 us).
+        // Enter bench mode with the gate closed and the camera facing forward.
         Feed_Config(RESCUE_TEAM_UNSET, 0U, RESCUE_MODE_BENCH_STRAIGHT);
         Feed_Bench_Cmd(BENCH_SERVO_POS_B, BENCH_SERVO_POS_A);
         for (; bt < 900U; ++bt) {
@@ -1519,7 +1538,7 @@ int main(int argc, char **argv) {
         }
         assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
         const uint16_t before_us = Gate_Servo.Get_Current_Us();
-        assert(before_us < Gate_Closed_Us && !Gate_Servo.Is_Settled());
+        assert(before_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
 
         // Inject UART RX fault mid-close -> Gate_Servo MUST abort closing and retract to Gate_Open_Us!
         huart1.rx_healthy = false;
@@ -1529,7 +1548,7 @@ int main(int argc, char **argv) {
             assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) == 0U);
             assert((Telemetry_Snapshot.fault_flags & FAULT_FLAG_UART_RX) != 0U);
             assert(!Rescue_Mission.Is_Gate_Closed_Cmd());
-            assert(Gate_Servo.Get_Current_Us() <= before_us);
+            assert(Gate_Servo.Get_Current_Us() >= before_us);
         }
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
@@ -1546,13 +1565,13 @@ int main(int argc, char **argv) {
         }
         assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
         const uint16_t before_wrong_view_us = Gate_Servo.Get_Current_Us();
-        assert(before_wrong_view_us < Gate_Closed_Us && !Gate_Servo.Is_Settled());
+        assert(before_wrong_view_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
         for (unsigned elapsed = 0U; elapsed < 600U; ++elapsed) {
             if ((elapsed % 25U) == 0U) { feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U); }
             Step(++tm, false);
             assert((Telemetry_Snapshot.status_flags & TEL_FLAG_VISION_FRESH) != 0U);
             assert(!Rescue_Mission.Is_Gate_Closed_Cmd());
-            assert(Gate_Servo.Get_Current_Us() <= before_wrong_view_us);
+            assert(Gate_Servo.Get_Current_Us() >= before_wrong_view_us);
         }
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
@@ -1567,17 +1586,17 @@ int main(int argc, char **argv) {
         }
         assert(Rescue_Mission.Get_State() == MISSION_CLOSE_GATE_VERIFY);
         const uint16_t before_same_drain_us = Gate_Servo.Get_Current_Us();
-        assert(before_same_drain_us < Gate_Closed_Us && !Gate_Servo.Is_Settled());
+        assert(before_same_drain_us > Gate_Closed_Us && !Gate_Servo.Is_Settled());
         feed_gate(CAMERA_VIEW_FAR, VIS_FLAG_TARGET_VALID, 0U);
         feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 1U);
         Step(++tm, false);
         assert(!Rescue_Mission.Is_Gate_Closed_Cmd());
         assert(Rescue_Mission.Get_State() == MISSION_INSPECT_CORRAL);
-        assert(Gate_Servo.Get_Current_Us() <= before_same_drain_us);
+        assert(Gate_Servo.Get_Current_Us() >= before_same_drain_us);
         for (unsigned elapsed = 0U; elapsed < 200U && !Gate_Servo.Is_Settled(); ++elapsed) {
             if ((elapsed % 25U) == 0U) { feed_gate(CAMERA_VIEW_NEAR, VIS_FLAG_CORRAL_SAFE | VIS_FLAG_SWEEP_CLEAR, 0U); }
             Step(++tm, false);
-            assert(Gate_Servo.Get_Current_Us() <= before_same_drain_us);
+            assert(Gate_Servo.Get_Current_Us() >= before_same_drain_us);
         }
         assert(Gate_Servo.Get_Current_Us() == Gate_Open_Us && Gate_Servo.Is_Settled());
         std::puts("PASS: UART RX fault, wrong-view frames, and same-drain FAR->NEAR mid-gate-close abort blind closure and retract gate to open");

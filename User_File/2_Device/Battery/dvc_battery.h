@@ -12,7 +12,21 @@ public:
         Pack_Voltage = pack_voltage;
         Last_Sample_Ms = now_ms;
         Sample_Received = true;
-        if (!(pack_voltage >= 6.0f * 3.3f))
+        if (pack_voltage >= 6.0f * 3.3f)
+        {
+            Valid_Voltage_Seen = true;
+            Undervoltage_Streak = 0U;
+            return;
+        }
+        // 冷启动尚未检测到有效 6S 电池电压前（如仅 USB 供电或上电爬升期）不锁死，接上正常电池自动就绪。
+        if (!Valid_Voltage_Seen)
+        {
+            return;
+        }
+        // 运行中连续多帧欠压才锁存保护，避免瞬态压降误锁红灯。
+        const uint8_t streak = static_cast<uint8_t>(Undervoltage_Streak + 1U);
+        Undervoltage_Streak = streak;
+        if (streak >= 10U)
         {
             Stop();
         }
@@ -40,7 +54,7 @@ public:
 
     bool Can_Run() const
     {
-        return Sample_Received && !Stop_Latched;
+        return Sample_Received && Valid_Voltage_Seen && !Stop_Latched;
     }
 
     bool Is_Fault_Latched() const
@@ -81,6 +95,8 @@ private:
     volatile float Pack_Voltage = 0.0f;
     volatile uint32_t Last_Sample_Ms = 0;
     volatile bool Sample_Received = false;
+    volatile bool Valid_Voltage_Seen = false;
+    volatile uint8_t Undervoltage_Streak = 0U;
     volatile bool Stop_Latched = false;
 };
 

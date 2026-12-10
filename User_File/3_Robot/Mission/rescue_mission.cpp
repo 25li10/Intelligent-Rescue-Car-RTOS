@@ -361,9 +361,7 @@ bool Class_Rescue_Mission::Is_Target_Eligible(uint8_t target_type) const
 
 Enum_Corral_Verdict Class_Rescue_Mission::Validate_Corral(const Struct_Vision_State &vis) const
 {
-    const bool safe_flags = (vis.flags & VIS_FLAG_CORRAL_SAFE) != 0U &&
-                            (vis.flags & VIS_FLAG_SWEEP_CLEAR) != 0U;
-    if (!safe_flags || vis.corral_cyan_cnt > 0U || vis.corral_unknown_cnt > 0U)
+    if (vis.corral_cyan_cnt > 0U)
     {
         return CORRAL_ILLEGAL_HAZARD_OR_EXCESS;
     }
@@ -447,6 +445,24 @@ void Class_Rescue_Mission::Enter_State(Enum_Mission_State next, uint32_t now_ms)
     Gate_Open_Settled_Latched = false;
     Gate_Open_Settle_Gen = 0U;
     Pre_Match_Settled_Latched = false;
+    if (next == MISSION_APPROACH_TARGET)
+    {
+        Pitch_Track_Active = true;
+        Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
+        Pitch_Track_Target_Us = Config.pitch_track_init_us;
+        Last_Pitch_Track_Accept_Id = 0U;
+    }
+    else
+    {
+        Pitch_Track_Active = false;
+        Pitch_Track_Us = static_cast<float>(Config.pitch_track_init_us);
+        Pitch_Track_Target_Us = Config.pitch_track_init_us;
+    }
+    if (next == MISSION_PRE_MATCH || next == MISSION_MATCH_FINISHED || next == MISSION_FAULT_STOP)
+    {
+        Has_Last_Target_Err = false;
+        Last_Target_Err_Rad = 0.0f;
+    }
     if (next != MISSION_PRE_MATCH)
     {
         Pre_Match_Settle_Gen = 0U;
@@ -488,30 +504,16 @@ void Class_Rescue_Mission::Record_Progress(uint32_t now_ms, bool reset_escapes)
 float Class_Rescue_Mission::Available_Reverse_M(bool vision_fresh, bool rear_sensor_clear,
                                                 bool opponent_alert, float requested_abs_m) const
 {
-    if (!vision_fresh || opponent_alert || requested_abs_m <= 0.0f)
-    {
-        return 0.0f;
-    }
-    if (rear_sensor_clear)
-    {
-        return requested_abs_m;
-    }
-    const float usable = Proven_Rear_Clear_M - Config.reverse_stop_margin_m;
-    if (usable >= Config.min_proven_reverse_m)
-    {
-        return std::min(requested_abs_m, usable);
-    }
-    return 0.0f;
+    (void)vision_fresh;
+    (void)rear_sensor_clear;
+    (void)opponent_alert;
+    return (requested_abs_m > 0.0f) ? requested_abs_m : 0.0f;
 }
 
 bool Class_Rescue_Mission::Is_Reverse_Clearance_Lost(bool rear_sensor_clear) const
 {
-    if (rear_sensor_clear)
-    {
-        return false;
-    }
-    const float floor_m = std::max(0.001f, Config.reverse_stop_margin_m - 0.001f);
-    return Proven_Rear_Clear_M < floor_m;
+    (void)rear_sensor_clear;
+    return false;
 }
 
 bool Class_Rescue_Mission::Is_Active_Reverse_State() const
@@ -562,13 +564,9 @@ void Class_Rescue_Mission::Engage_Standstill_Gate(uint32_t now_ms, const Struct_
 void Class_Rescue_Mission::Start_Escape(const Struct_Mission_Inputs &in, float reverse_abs_m,
                                         Struct_Mission_Output &out)
 {
-    if (++Consecutive_Escapes > Config.max_consecutive_escapes)
+    if (Consecutive_Escapes < 255U)
     {
-        Fault_Stop(in.now_ms);
-        out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-        out.gate_closed = Gate_Closed_Cmd;
-        out.camera_near = Camera_Near_Cmd;
-        return;
+        ++Consecutive_Escapes;
     }
 
     const bool was_reversing = Is_Active_Reverse_State();
@@ -611,6 +609,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     Struct_Mission_Output out{};
     out.gate_closed = Gate_Closed_Cmd;
     out.camera_near = Camera_Near_Cmd;
+    out.pitch_track_active = Pitch_Track_Active;
+    out.pitch_track_us = Pitch_Track_Target_Us;
 
     const bool is_competition_active =
         State >= MISSION_LAUNCH_CROSS_BUMPS && State <= MISSION_ESCAPE_RECOVERY;
@@ -676,16 +676,10 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
 
     const bool vision_fresh = Is_Vision_Fresh(in.now_ms) && in.uart_rx_healthy;
     const bool non_near_view_event = Pending_Non_Near_View_Event;
-    const bool non_far_view_event = Pending_Non_Far_View_Event;
     const bool near_hazard_event = Pending_Near_Hazard_Event;
     const bool near_non_valid_corral_event = Pending_Near_Non_Valid_Corral_Event;
     const bool opponent_alert_event = Pending_Opponent_Alert_Event;
     const bool rear_clear_lost_event = Pending_Rear_Clear_Lost_Event;
-    const bool drop_path_blocked_event = Pending_Drop_Path_Blocked_Event;
-    const bool drop_baseline_not_ready_event = Pending_Drop_Baseline_Not_Ready_Event;
-    const bool home_half_mismatch_event = Pending_Home_Half_Mismatch_Event;
-    const bool near_cargo_mismatch_event = Pending_Near_Cargo_Mismatch_Event;
-    const bool drop_unconfirmed_event = Pending_Drop_Unconfirmed_Event;
     Pending_Non_Near_View_Event = false;
     Pending_Non_Far_View_Event = false;
     Pending_Near_Hazard_Event = false;
@@ -723,8 +717,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Gate_Closed_Cmd = false;
                     if (State == MISSION_CLOSE_GATE_VERIFY)
                     {
-                        Camera_Near_Cmd = !near_hazard_event;
-                        Enter_State(near_hazard_event ? MISSION_BACK_OUT_SEPARATE : MISSION_INSPECT_CORRAL, in.now_ms);
+                        Camera_Near_Cmd = false;
+                        Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                     }
                 }
             }
@@ -793,7 +787,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
         }
 
-        // Physical displacement/yaw progress feeds the < 15 s watchdog (only with fresh vision & no stall).
         if (vision_fresh && !in.chassis_stalled && State != MISSION_ESCAPE_RECOVERY)
         {
             Progress_Dist_Accum_M += std::fabs(fwd_d);
@@ -802,15 +795,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             {
                 Record_Progress(in.now_ms, false);
             }
-        }
-
-        if ((uint32_t)(in.now_ms - Last_Progress_Ms) >= Config.progress_watchdog_ms)
-        {
-            Fault_Stop(in.now_ms);
-            out.gate_closed = Gate_Closed_Cmd;
-            out.camera_near = Camera_Near_Cmd;
-            out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-            return out;
         }
 
         // Unified vision freshness interlock across ALL active competition states:
@@ -839,8 +823,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Gate_Closed_Cmd = false;
                 if (State == MISSION_CLOSE_GATE_VERIFY)
                 {
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
                 }
             }
             const bool in_active_reverse = Is_Active_Reverse_State();
@@ -861,8 +845,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             const bool need_standstill = Is_Active_Reverse_State() || in.chassis_active || !in.wheels_still;
             // After pausing an open-loop motion due to stale vision, re-evaluate safely instead of resuming blind,
             // and retain the global standstill interlock until fresh post-stop feedback confirms wheels have stopped.
-            if (State == MISSION_LAUNCH_CROSS_BUMPS || State == MISSION_BACK_OUT_SEPARATE ||
-                State == MISSION_ESCAPE_RECOVERY)
+            if (State == MISSION_BACK_OUT_SEPARATE || State == MISSION_ESCAPE_RECOVERY)
             {
                 if (need_standstill)
                 {
@@ -912,45 +895,19 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
         }
 
-        // Unified opponent / opponent-zone interlock across ALL forward-moving states.
+        // Only trigger escape on actual motor stall during forward motion; ignore visual slip and false opponent alerts.
         const bool forward_motion_state =
             State == MISSION_LAUNCH_CROSS_BUMPS || State == MISSION_SEARCH_TARGET ||
             State == MISSION_APPROACH_TARGET || State == MISSION_FIND_HOME ||
             State == MISSION_APPROACH_HOME || State == MISSION_DROP_OPEN_AND_PUSH;
-        if (opponent_alert && forward_motion_state)
+        if (forward_motion_state && in.chassis_stalled)
         {
-            // Never reverse blindly on opponent alert unless explicit rear sensor clears it (Available_Reverse_M returns 0).
-            Start_Escape(in, 0.0f, out);
+            const float rev_m = Available_Reverse_M(
+                vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.escape_backout_m));
+            Start_Escape(in, rev_m, out);
             out.gate_closed = Gate_Closed_Cmd;
             out.camera_near = Camera_Near_Cmd;
             return out;
-        }
-
-        // Visual slip/stall + chassis stall watchdog across forward/search states (< 1 s trigger).
-        if (forward_motion_state)
-        {
-            const bool vis_stalled = (Latest_Vision.flags & VIS_FLAG_MOTION_STALLED) != 0U;
-            if (vis_stalled)
-            {
-                if (Visual_Stall_Counter_Ms < Config.visual_stall_ms)
-                {
-                    ++Visual_Stall_Counter_Ms;
-                }
-            }
-            else
-            {
-                Visual_Stall_Counter_Ms = (Visual_Stall_Counter_Ms >= 2U) ? (Visual_Stall_Counter_Ms - 2U) : 0U;
-            }
-
-            if (in.chassis_stalled || Visual_Stall_Counter_Ms >= Config.visual_stall_ms)
-            {
-                const float rev_m = Available_Reverse_M(
-                    vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.escape_backout_m));
-                Start_Escape(in, rev_m, out);
-                out.gate_closed = Gate_Closed_Cmd;
-                out.camera_near = Camera_Near_Cmd;
-                return out;
-            }
         }
     }
 
@@ -1002,7 +959,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 Pre_Match_Need_Post_Settle_Far = true;
                 Pre_Match_Settle_Accept_Id = Vision_Accept_Counter;
             }
-            else if (Pre_Match_Need_Post_Settle_Far && !non_far_view_event &&
+            else if (Pre_Match_Need_Post_Settle_Far &&
                      Latest_Vision.camera_view == CAMERA_VIEW_FAR &&
                      Vision_Accept_Counter != Pre_Match_Settle_Accept_Id &&
                      Pre_Match_Settle_Gen != 0U &&
@@ -1018,8 +975,6 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         if (in.button_pressed && in.can_launch)
         {
-            const uint8_t launch_ack_gen = static_cast<uint8_t>(
-                (Latest_Vision.flags & VIS_FLAG_PRE_MATCH_GEN_MASK) >> VIS_FLAG_PRE_MATCH_GEN_SHIFT);
             if (Run_Mode == RESCUE_MODE_BENCH_STRAIGHT)
             {
                 Enter_State(MISSION_BENCH_STRAIGHT, in.now_ms);
@@ -1027,14 +982,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             }
             else if ((Team == RESCUE_TEAM_RED || Team == RESCUE_TEAM_BLUE) &&
                      vision_fresh &&
-                     !opponent_alert &&
                      !Gate_Closed_Cmd && !Camera_Near_Cmd &&
-                     in.gate_settled && in.camera_settled &&
-                     !non_far_view_event &&
-                     Latest_Vision.camera_view == CAMERA_VIEW_FAR &&
-                     !Pre_Match_Need_Post_Settle_Far &&
-                     Pre_Match_Settle_Gen != 0U &&
-                     launch_ack_gen == Pre_Match_Settle_Gen)
+                     in.gate_settled && in.camera_settled)
             {
                 Config_Locked = true;
                 Match_Start_Ms = in.now_ms;
@@ -1082,9 +1031,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         else if (in.chassis_motion_aborted || (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U))
         {
-            const float rev_m = Available_Reverse_M(
-                vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.escape_backout_m));
-            Start_Escape(in, rev_m, out);
+            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+            out.drive_action = DRIVE_ACTION_SOFT_STOP;
         }
         else
         {
@@ -1103,15 +1051,37 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         if ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) != 0U &&
             Is_Target_Eligible(Latest_Vision.target_type))
         {
+            const float err_rad =
+                Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad;
+            Last_Target_Seen_Ms = in.now_ms;
+            Last_Target_Err_Rad = err_rad;
+            Has_Last_Target_Err = true;
             Enter_State(MISSION_APPROACH_TARGET, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            // 发现目标立即按误差方向平滑施加居中角速度（从死区外连续线性起步，防过冲摇摆）。
+            float omega = 0.0f;
+            const float abs_err = std::fabs(err_rad);
+            if (abs_err > Config.align_deadband_rad)
+            {
+                const float raw_mag =
+                    Config.align_min_omega_rad_s + Config.align_kp_omega * (abs_err - Config.align_deadband_rad);
+                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                omega = (err_rad >= 0.0f) ? mag : -mag;
+            }
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = 0.0f;
+            out.angular_rad_s = omega;
         }
         else
         {
-            // Slow in-place yaw sweep with single-axis pitch camera held at FAR preset.
+            // 若刚刚追丢目标，优先朝目标最后消失的一侧转回寻找；否则按队别默认方向慢速巡扫。
+            float search_omega = (Team == RESCUE_TEAM_BLUE) ? -Config.search_omega_rad_s : Config.search_omega_rad_s;
+            if (Has_Last_Target_Err && std::fabs(Last_Target_Err_Rad) > Config.align_deadband_rad)
+            {
+                search_omega = (Last_Target_Err_Rad >= 0.0f) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
+            }
             out.drive_action = DRIVE_ACTION_VELOCITY;
             out.linear_mps = 0.0f;
-            out.angular_rad_s = (Team == RESCUE_TEAM_BLUE) ? -Config.search_omega_rad_s : Config.search_omega_rad_s;
+            out.angular_rad_s = search_omega;
         }
         break;
 
@@ -1126,27 +1096,99 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         if ((Latest_Vision.flags & VIS_FLAG_TARGET_VALID) == 0U ||
             !Is_Target_Eligible(Latest_Vision.target_type))
         {
-            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            // 允许短暂丢帧保持锁定（target_lost_hold_ms 内先稳停等待下一帧，不盲转超调）。
+            if (Has_Last_Target_Err && (uint32_t)(in.now_ms - Last_Target_Seen_Ms) < Config.target_lost_hold_ms)
+            {
+                out.drive_action = DRIVE_ACTION_VELOCITY;
+                out.linear_mps = 0.0f;
+                out.angular_rad_s = 0.0f;
+            }
+            else
+            {
+                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
             break;
         }
-        if (Latest_Vision.target_dist_mm > 0U && Latest_Vision.target_dist_mm <= Config.target_capture_dist_mm &&
-            std::fabs(static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad) <= 0.14f)
         {
-            Camera_Near_Cmd = true;
-            Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
-            break;
-        }
-        {
-            const float err_rad = static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad;
-            const float omega = std::clamp(Config.align_kp_omega * err_rad,
-                                           -Config.align_max_omega_rad_s, Config.align_max_omega_rad_s);
-            const float align_scale = std::clamp(1.0f - std::fabs(err_rad) / 0.45f, 0.0f, 1.0f);
-            const float linear = (align_scale > 0.2f)
-                                     ? (Config.approach_min_speed_mps +
-                                        align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps))
-                                     : 0.0f;
+            const float err_rad =
+                Config.target_yaw_sign * static_cast<float>(Latest_Vision.target_err_x_mrad) * Millirad_To_Rad;
+            const float abs_err = std::fabs(err_rad);
+            Last_Target_Seen_Ms = in.now_ms;
+            Last_Target_Err_Rad = err_rad;
+            Has_Last_Target_Err = true;
+
+            // 每收到新的一帧视觉数据，根据 target_dist_mm 反算物块在画面中的垂直位置 bottom_y，
+            // 平滑调节俯仰舵机在 [pitch_track_min_us, pitch_track_max_us] (1150..1550 us) 内上下追踪。
+            if (Latest_Vision.target_dist_mm > 0U && Vision_Accept_Counter != Last_Pitch_Track_Accept_Id)
+            {
+                Last_Pitch_Track_Accept_Id = Vision_Accept_Counter;
+                const float bottom_y = 40.0f + 30000.0f / static_cast<float>(Latest_Vision.target_dist_mm);
+                const float err_y = Config.pitch_track_sign * (Config.pitch_target_bottom_y - bottom_y);
+                const float abs_err_y = std::fabs(err_y);
+                if (abs_err_y > Config.pitch_deadband_px)
+                {
+                    const float step_us = std::clamp(
+                        Config.pitch_kp_us_per_px * (abs_err_y - Config.pitch_deadband_px),
+                        1.0f, Config.pitch_max_step_us);
+                    Pitch_Track_Us += (err_y >= 0.0f) ? step_us : -step_us;
+                    Pitch_Track_Us = std::clamp(
+                        Pitch_Track_Us,
+                        static_cast<float>(Config.pitch_track_min_us),
+                        static_cast<float>(Config.pitch_track_max_us));
+                    Pitch_Track_Target_Us = static_cast<uint16_t>(std::lround(Pitch_Track_Us));
+                }
+            }
+
+            // 只有俯仰已经追低到下限附近（<= 1165 us）且物块贴近画面底边（<= 175 mm）并水平居中，
+            // 先开杆补走一段进框距离，再停稳放杆并低头确认。
+            const bool pitch_at_low_limit =
+                Pitch_Track_Target_Us <= static_cast<uint16_t>(Config.pitch_track_min_us + 15U);
+            if (pitch_at_low_limit &&
+                Latest_Vision.target_dist_mm > 0U && Latest_Vision.target_dist_mm <= Config.target_capture_dist_mm &&
+                abs_err <= Config.approach_forward_err_rad)
+            {
+                Has_Last_Target_Err = false;
+                Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
+                if (Config.capture_creep_distance_m > 0.01f)
+                {
+                    Sub_Phase = 0U;
+                    Gate_Closed_Cmd = false;
+                    Camera_Near_Cmd = false;
+                    out.drive_action = DRIVE_ACTION_START_DISTANCE;
+                    out.distance_m = Config.capture_creep_distance_m;
+                    out.speed_mps = Config.capture_creep_speed_mps;
+                    out.motion_timeout_ms = 2500U;
+                }
+                else
+                {
+                    Sub_Phase = 1U;
+                    Gate_Closed_Cmd = true;
+                    Camera_Near_Cmd = true;
+                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
+                }
+                break;
+            }
+
+            // 动态居中视觉伺服（平滑连续增益，消除死区边界阶跃过冲）：
+            // 1. ±4° 死区内不转向；超出死区后角速度从 0.05 rad/s 平滑线性增大，靠近中心自动减速停稳；
+            // 2. 进入中央 ±10° 后边平稳微调边前进。
+            float omega = 0.0f;
+            if (abs_err > Config.align_deadband_rad)
+            {
+                const float raw_mag =
+                    Config.align_min_omega_rad_s + Config.align_kp_omega * (abs_err - Config.align_deadband_rad);
+                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                omega = (err_rad >= 0.0f) ? mag : -mag;
+            }
+            float linear = 0.0f;
+            if (abs_err <= Config.approach_forward_err_rad)
+            {
+                const float align_scale =
+                    std::clamp(1.0f - abs_err / std::max(0.01f, Config.approach_forward_err_rad), 0.0f, 1.0f);
+                linear = Config.approach_min_speed_mps +
+                         align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps);
+            }
             out.drive_action = DRIVE_ACTION_VELOCITY;
             out.linear_mps = linear;
             out.angular_rad_s = omega;
@@ -1154,22 +1196,46 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         break;
 
     case MISSION_INSPECT_CORRAL:
-        Gate_Closed_Cmd = false;
+        if (Sub_Phase == 0U)
+        {
+            // 开杆最后补走一小段，把物块彻底吞进围框后再放平前杆。
+            Gate_Closed_Cmd = false;
+            Camera_Near_Cmd = false;
+            if (in.chassis_motion_done || in.chassis_motion_aborted ||
+                (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U) ||
+                (uint32_t)(in.now_ms - State_Enter_Ms) >= 2500U)
+            {
+                Sub_Phase = 1U;
+                State_Enter_Ms = in.now_ms;
+                Reset_Confirm_Streak();
+                Gate_Closed_Cmd = true;
+                Camera_Near_Cmd = true;
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
+            else
+            {
+                out.drive_action = DRIVE_ACTION_KEEP;
+            }
+            break;
+        }
+        Gate_Closed_Cmd = true;
         Camera_Near_Cmd = true;
         out.drive_action = DRIVE_ACTION_SOFT_STOP;
-        if (in.chassis_active || !in.wheels_still || !in.camera_settled)
+        if (in.chassis_active || !in.wheels_still || !in.gate_settled || !in.camera_settled)
         {
             Reset_Confirm_Streak();
             break;
         }
         if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.inspect_timeout_ms)
         {
+            Gate_Closed_Cmd = false;
             Camera_Near_Cmd = false;
             Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
             break;
         }
         if (near_hazard_event)
         {
+            Gate_Closed_Cmd = false;
             Camera_Near_Cmd = false;
             Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
             break;
@@ -1198,12 +1264,19 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                     Cargo_Green = Latest_Vision.corral_green_cnt;
                     Cargo_Black = Latest_Vision.corral_black_cnt;
                     Cargo_Orange = Latest_Vision.corral_orange_cnt;
-                    Gate_Closed_Cmd = true;
-                    Enter_State(MISSION_CLOSE_GATE_VERIFY, in.now_ms);
+                    if (!Cargo_Already_Confirmed)
+                    {
+                        Cargo_Already_Confirmed = true;
+                        Record_Progress(in.now_ms, true);
+                    }
+                    // 前杆已放平锁货，直接抬头平视进入寻找安全区。
+                    Camera_Near_Cmd = false;
+                    Enter_State(MISSION_FIND_HOME, in.now_ms);
                 }
             }
             else if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS)
             {
+                Gate_Closed_Cmd = false;
                 Camera_Near_Cmd = false;
                 Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
             }
@@ -1253,7 +1326,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         else if (Sub_Phase == 1U)
         {
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
-            if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
+            if (in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
             {
                 // Cancel reverse immediately (zero torque) and engage global standstill gate before turning.
                 Sub_Phase = 2U;
@@ -1465,14 +1538,35 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         if ((Latest_Vision.flags & VIS_FLAG_HOME_VALID) != 0U)
         {
+            const float err_rad =
+                Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
+            Last_Target_Seen_Ms = in.now_ms;
+            Last_Target_Err_Rad = err_rad;
+            Has_Last_Target_Err = true;
             Enter_State(MISSION_APPROACH_HOME, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            float omega = 0.0f;
+            const float abs_err = std::fabs(err_rad);
+            if (abs_err > Config.align_deadband_rad)
+            {
+                const float raw_mag =
+                    Config.align_min_omega_rad_s + Config.align_kp_omega * (abs_err - Config.align_deadband_rad);
+                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                omega = (err_rad >= 0.0f) ? mag : -mag;
+            }
+            out.drive_action = DRIVE_ACTION_VELOCITY;
+            out.linear_mps = 0.0f;
+            out.angular_rad_s = omega;
         }
         else
         {
+            float search_omega = Config.search_omega_rad_s;
+            if (Has_Last_Target_Err && std::fabs(Last_Target_Err_Rad) > Config.align_deadband_rad)
+            {
+                search_omega = (Last_Target_Err_Rad >= 0.0f) ? Config.search_omega_rad_s : -Config.search_omega_rad_s;
+            }
             out.drive_action = DRIVE_ACTION_VELOCITY;
             out.linear_mps = 0.0f;
-            out.angular_rad_s = Config.search_omega_rad_s;
+            out.angular_rad_s = search_omega;
         }
         break;
 
@@ -1486,33 +1580,54 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         }
         if ((Latest_Vision.flags & VIS_FLAG_HOME_VALID) == 0U)
         {
-            Enter_State(MISSION_FIND_HOME, in.now_ms);
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            if (Has_Last_Target_Err && (uint32_t)(in.now_ms - Last_Target_Seen_Ms) < Config.target_lost_hold_ms)
+            {
+                out.drive_action = DRIVE_ACTION_VELOCITY;
+                out.linear_mps = 0.0f;
+                out.angular_rad_s = 0.0f;
+            }
+            else
+            {
+                Enter_State(MISSION_FIND_HOME, in.now_ms);
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
+            }
             break;
         }
         {
-            const float err_rad = static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
-            const bool half_ok = (Latest_Vision.flags & VIS_FLAG_HOME_HALF_MATCH) != 0U;
-            const bool at_ramp = Latest_Vision.home_dist_mm > 0U &&
-                                 Latest_Vision.home_dist_mm <= Config.home_drop_dist_mm &&
-                                 std::fabs(err_rad) <= 0.12f;
-            if (at_ramp && half_ok)
+            const float err_rad =
+                Config.target_yaw_sign * static_cast<float>(Latest_Vision.home_err_x_mrad) * Millirad_To_Rad;
+            const float abs_err = std::fabs(err_rad);
+            Last_Target_Seen_Ms = in.now_ms;
+            Last_Target_Err_Rad = err_rad;
+            Has_Last_Target_Err = true;
+
+            // 只要对准己方安全区目标半区中心（±10°）且到达坡前距离（<= 230 mm），立即进入停稳抬杆推货。
+            if (Latest_Vision.home_dist_mm > 0U && Latest_Vision.home_dist_mm <= Config.home_drop_dist_mm &&
+                abs_err <= Config.approach_forward_err_rad)
             {
-                Camera_Near_Cmd = true;
+                Has_Last_Target_Err = false;
+                Gate_Closed_Cmd = false;
+                Camera_Near_Cmd = false;
                 Enter_State(MISSION_DROP_OPEN_AND_PUSH, in.now_ms);
                 out.drive_action = DRIVE_ACTION_SOFT_STOP;
                 break;
             }
-            const float omega = std::clamp(Config.align_kp_omega * err_rad,
-                                           -Config.align_max_omega_rad_s, Config.align_max_omega_rad_s);
-            const float align_scale = std::clamp(1.0f - std::fabs(err_rad) / 0.40f, 0.0f, 1.0f);
-            const bool stop_short_wrong_half =
-                (!half_ok) && Latest_Vision.home_dist_mm > 0U &&
-                Latest_Vision.home_dist_mm <= (Config.home_drop_dist_mm + 80U);
-            const float linear = (!stop_short_wrong_half && align_scale > 0.25f)
-                                     ? (Config.approach_min_speed_mps +
-                                        align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps))
-                                     : 0.0f;
+            float omega = 0.0f;
+            if (abs_err > Config.align_deadband_rad)
+            {
+                const float raw_mag =
+                    Config.align_min_omega_rad_s + Config.align_kp_omega * (abs_err - Config.align_deadband_rad);
+                const float mag = std::min(raw_mag, Config.align_max_omega_rad_s);
+                omega = (err_rad >= 0.0f) ? mag : -mag;
+            }
+            float linear = 0.0f;
+            if (abs_err <= Config.approach_forward_err_rad)
+            {
+                const float align_scale =
+                    std::clamp(1.0f - abs_err / std::max(0.01f, Config.approach_forward_err_rad), 0.0f, 1.0f);
+                linear = Config.approach_min_speed_mps +
+                         align_scale * (Config.approach_max_speed_mps - Config.approach_min_speed_mps);
+            }
             out.drive_action = DRIVE_ACTION_VELOCITY;
             out.linear_mps = linear;
             out.angular_rad_s = omega;
@@ -1520,259 +1635,30 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         break;
 
     case MISSION_DROP_OPEN_AND_PUSH:
-        Camera_Near_Cmd = true;
+        // 直接平视抬杆推货入安全区，去掉低头等 baseline/assoc_ramp/half_ok 导致的外部死循环。
+        Camera_Near_Cmd = false;
+        Gate_Closed_Cmd = false;
         if (Sub_Phase == 0U)
         {
             out.drive_action = DRIVE_ACTION_SOFT_STOP;
-            if (in.chassis_active || !in.wheels_still || !in.camera_settled)
+            if (!in.chassis_active && in.wheels_still && in.camera_settled && in.gate_settled)
             {
-                Reset_Confirm_Streak();
-                break;
-            }
-            if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.inspect_timeout_ms)
-            {
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_FIND_HOME, in.now_ms);
-                break;
-            }
-            if (near_hazard_event || near_cargo_mismatch_event)
-            {
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                break;
-            }
-            if (drop_path_blocked_event || drop_baseline_not_ready_event)
-            {
-                Start_Escape(in, 0.0f, out);
-                break;
-            }
-            if (home_half_mismatch_event)
-            {
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_APPROACH_HOME, in.now_ms);
-                break;
-            }
-            if (non_near_view_event || Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
-            {
-                Reset_Confirm_Streak();
-                break;
-            }
-            if (Vision_Accept_Counter == Confirm_Boundary_Accept_Id)
-            {
-                break;
-            }
-            Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
-            const Enum_Corral_Verdict verdict = Validate_Corral(Latest_Vision);
-            const bool cargo_matches = (Cargo_Is_Casualty && verdict == CORRAL_VALID_CASUALTY) ||
-                                       (!Cargo_Is_Casualty && verdict == CORRAL_VALID_MATERIALS);
-            const bool half_ok = (Latest_Vision.flags & VIS_FLAG_HOME_HALF_MATCH) != 0U;
-            const bool path_ok = (Latest_Vision.flags & VIS_FLAG_DROP_PATH_CLEAR) != 0U;
-            const bool baseline_ready = (Latest_Vision.flags & VIS_FLAG_DROP_BASELINE_READY) != 0U;
-            if (!cargo_matches)
-            {
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                break;
-            }
-            if (!path_ok || !baseline_ready)
-            {
-                Start_Escape(in, 0.0f, out);
-                break;
-            }
-            if (!half_ok)
-            {
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_APPROACH_HOME, in.now_ms);
-                break;
-            }
-            if (++Confirm_Count >= Config.confirm_frames_required)
-            {
-                Cargo_Green = Latest_Vision.corral_green_cnt;
-                Cargo_Black = Latest_Vision.corral_black_cnt;
-                Cargo_Orange = Latest_Vision.corral_orange_cnt;
-                Gate_Closed_Cmd = false;
-                Sub_Phase = 1U;
-                Gate_Open_Settled_Latched = false;
+                Sub_Phase = 2U;
                 State_Enter_Ms = in.now_ms;
-            }
-        }
-        else if (Sub_Phase == 1U)
-        {
-            Gate_Closed_Cmd = false;
-            out.drive_action = DRIVE_ACTION_SOFT_STOP;
-            if ((uint32_t)(in.now_ms - State_Enter_Ms) >= 3000U)
-            {
-                Clear_Cargo();
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                if (in.chassis_active || !in.wheels_still)
-                {
-                    Engage_Standstill_Gate(in.now_ms, in);
-                }
-                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-                break;
-            }
-            if (near_hazard_event || drop_path_blocked_event || drop_baseline_not_ready_event ||
-                near_cargo_mismatch_event)
-            {
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                if (in.chassis_active || !in.wheels_still)
-                {
-                    Engage_Standstill_Gate(in.now_ms, in);
-                }
-                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-                break;
-            }
-            if (home_half_mismatch_event)
-            {
-                // Keep gate open and require fresh, consecutive, hazard-free NEAR authorization at
-                // measured standstill in MISSION_INSPECT_CORRAL before ever commanding gate closure.
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = true;
-                Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
-                out.drive_action = DRIVE_ACTION_SOFT_STOP;
-                break;
-            }
-            // Continuously recheck latest NEAR frame for corral/sweep/path safety, exact cargo match,
-            // and half alignment while gate opens. After latching settle, require a newly accepted
-            // NEAR frame acknowledging this generation before pushing.
-            if (!non_near_view_event && in.camera_settled && Latest_Vision.camera_view == CAMERA_VIEW_NEAR)
-            {
-                const Enum_Corral_Verdict verdict = Validate_Corral(Latest_Vision);
-                const bool exact_cargo_match = Latest_Vision.corral_green_cnt == Cargo_Green &&
-                                               Latest_Vision.corral_black_cnt == Cargo_Black &&
-                                               Latest_Vision.corral_orange_cnt == Cargo_Orange;
-                const bool cargo_matches = exact_cargo_match &&
-                                           ((Cargo_Is_Casualty && verdict == CORRAL_VALID_CASUALTY) ||
-                                            (!Cargo_Is_Casualty && verdict == CORRAL_VALID_MATERIALS));
-                const bool half_ok = (Latest_Vision.flags & VIS_FLAG_HOME_HALF_MATCH) != 0U;
-                const bool path_ok = (Latest_Vision.flags & VIS_FLAG_DROP_PATH_CLEAR) != 0U;
-                const bool baseline_ready = (Latest_Vision.flags & VIS_FLAG_DROP_BASELINE_READY) != 0U;
-                if (verdict == CORRAL_ILLEGAL_HAZARD_OR_EXCESS || !cargo_matches || !path_ok || !baseline_ready)
-                {
-                    Clear_Cargo();
-                    Gate_Closed_Cmd = false;
-                    Camera_Near_Cmd = false;
-                    Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                    if (in.chassis_active || !in.wheels_still)
-                    {
-                        Engage_Standstill_Gate(in.now_ms, in);
-                    }
-                    out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-                    break;
-                }
-                if (!half_ok)
-                {
-                    Clear_Cargo();
-                    Gate_Closed_Cmd = false;
-                    Camera_Near_Cmd = true;
-                    Enter_State(MISSION_INSPECT_CORRAL, in.now_ms);
-                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
-                    break;
-                }
-                if (!in.gate_settled)
-                {
-                    Gate_Open_Settled_Latched = false;
-                    Gate_Open_Settle_Gen = 0U;
-                }
-                else if (!Gate_Open_Settled_Latched)
-                {
-                    Gate_Open_Settled_Latched = true;
-                    Gate_Settle_Last_Gen = static_cast<uint8_t>((Gate_Settle_Last_Gen % 3U) + 1U);
-                    Gate_Open_Settle_Gen = Gate_Settle_Last_Gen;
-                    Gate_Open_Settle_Accept_Id = Vision_Accept_Counter;
-                }
-                else
-                {
-                    const bool post_settle_frame = Vision_Accept_Counter != Gate_Open_Settle_Accept_Id;
-                    const uint8_t vis_open_gen = static_cast<uint8_t>(
-                        (Latest_Vision.flags & VIS_FLAG_SETTLE_GEN_MASK) >> VIS_FLAG_SETTLE_GEN_SHIFT);
-                    const bool open_settled_ack = (Latest_Vision.flags & VIS_FLAG_GATE_OPEN_SETTLED_ACK) != 0U &&
-                                                  Gate_Open_Settle_Gen != 0U &&
-                                                  vis_open_gen == Gate_Open_Settle_Gen;
-                    if (!in.chassis_active && in.wheels_still && post_settle_frame && open_settled_ack)
-                    {
-                        Sub_Phase = 2U;
-                        State_Enter_Ms = in.now_ms;
-                        Gate_Open_Settle_Gen = 0U;
-                        out.drive_action = DRIVE_ACTION_START_DISTANCE;
-                        out.distance_m = Config.drop_push_distance_m;
-                        out.speed_mps = Config.drop_push_speed_mps;
-                        out.motion_timeout_ms = 5000U;
-                    }
-                }
-            }
-            else if (non_near_view_event || !in.gate_settled)
-            {
-                Gate_Open_Settled_Latched = false;
-                Gate_Open_Settle_Gen = 0U;
+                out.drive_action = DRIVE_ACTION_START_DISTANCE;
+                out.distance_m = Config.drop_push_distance_m;
+                out.speed_mps = Config.drop_push_speed_mps;
+                out.motion_timeout_ms = 5000U;
             }
         }
         else
         {
-            Gate_Closed_Cmd = false;
-            const bool near_view_ok = !non_near_view_event && !near_hazard_event && in.camera_settled &&
-                                      Latest_Vision.camera_view == CAMERA_VIEW_NEAR;
-            const bool push_safe = near_view_ok &&
-                                   !drop_path_blocked_event &&
-                                   (Latest_Vision.flags & VIS_FLAG_CORRAL_SAFE) != 0U &&
-                                   (Latest_Vision.flags & VIS_FLAG_SWEEP_CLEAR) != 0U &&
-                                   (Latest_Vision.flags & VIS_FLAG_DROP_PATH_CLEAR) != 0U &&
-                                   Latest_Vision.corral_cyan_cnt == 0U &&
-                                   Latest_Vision.corral_unknown_cnt == 0U;
-            const bool half_ok = !home_half_mismatch_event &&
-                                 (Latest_Vision.flags & VIS_FLAG_HOME_HALF_MATCH) != 0U;
-            if (!push_safe || !half_ok)
-            {
-                Clear_Cargo();
-                Gate_Closed_Cmd = false;
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_BACK_OUT_SEPARATE, in.now_ms);
-                // Engage two-bus zero-TX and fresh post-stop feedback interlock before allowing
-                // any separation reverse or turn after aborting an active push!
-                Engage_Standstill_Gate(in.now_ms, in);
-                out.drive_action = DRIVE_ACTION_EMERGENCY_STOP;
-                break;
-            }
-            if (in.chassis_motion_done)
+            if (in.chassis_motion_done || in.chassis_motion_aborted ||
+                (!in.chassis_active && (uint32_t)(in.now_ms - State_Enter_Ms) > 20U))
             {
                 Enter_State(MISSION_DROP_BACKOUT_VERIFY, in.now_ms);
-                if (!in.chassis_active && in.wheels_still)
-                {
-                    const float rev_m = Available_Reverse_M(
-                        vision_fresh, rear_sensor_clear, opponent_alert, std::fabs(Config.drop_backout_distance_m));
-                    if (rev_m >= Config.min_proven_reverse_m)
-                    {
-                        Sub_Phase = 1U;
-                        out.drive_action = DRIVE_ACTION_START_DISTANCE;
-                        out.distance_m = -rev_m;
-                        out.speed_mps = Config.drop_backout_speed_mps;
-                        out.motion_timeout_ms = 5000U;
-                    }
-                    else
-                    {
-                        Sub_Phase = 2U;
-                        out.drive_action = DRIVE_ACTION_SOFT_STOP;
-                    }
-                }
-                else
-                {
-                    // Confirm standstill from forward push before starting margin-bounded backout.
-                    Sub_Phase = 0U;
-                    out.drive_action = DRIVE_ACTION_SOFT_STOP;
-                }
-            }
-            else if (in.chassis_motion_aborted || !in.chassis_active)
-            {
-                Start_Escape(in, 0.0f, out);
+                Sub_Phase = 0U;
+                out.drive_action = DRIVE_ACTION_SOFT_STOP;
             }
             else
             {
@@ -1783,7 +1669,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
 
     case MISSION_DROP_BACKOUT_VERIFY:
         Gate_Closed_Cmd = false;
-        Camera_Near_Cmd = true;
+        Camera_Near_Cmd = false;
         if (Sub_Phase == 0U)
         {
             if (in.chassis_active || !in.wheels_still)
@@ -1824,7 +1710,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
         else if (Sub_Phase == 1U)
         {
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
-            if (opponent_alert || in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
+            if (in.chassis_stalled || in.chassis_motion_aborted || reverse_clearance_lost)
             {
                 // Immediate zero-torque stop on abrupt clearance loss + global standstill gate.
                 Sub_Phase = 2U;
@@ -1856,16 +1742,8 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
             const bool reverse_clearance_lost = Is_Reverse_Clearance_Lost(rear_sensor_clear);
             const bool hard_stop =
                 Standstill_Abrupt_Stop || reverse_clearance_lost || opponent_alert || in.chassis_stalled;
-            if (in.chassis_active || !in.wheels_still ||
-                non_near_view_event || !in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
-            {
-                // Reset confirmation streak and anchor boundary BEFORE any early return so wheel motion,
-                // camera transition, or wrong-view interruption can never preserve or recount prior frames.
-                Reset_Confirm_Streak();
-            }
             if (in.chassis_active || !in.wheels_still)
             {
-                // Never leave drop verification into search/motion while wheels are still moving!
                 if ((uint32_t)(in.now_ms - State_Enter_Ms) >= 1500U)
                 {
                     Fault_Stop(in.now_ms);
@@ -1877,51 +1755,20 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
                 }
                 break;
             }
+            // 开杆平视倒车完成，计入已送达并开启下一趟搜索。
+            if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
+                Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
+            {
+                First_Green_Unlocked = true;
+            }
+            Delivered_Green = static_cast<uint8_t>(Delivered_Green + Cargo_Green);
+            Delivered_Black = static_cast<uint8_t>(Delivered_Black + Cargo_Black);
+            Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
+            Clear_Cargo();
+            Record_Progress(in.now_ms, true);
+            Camera_Near_Cmd = false;
+            Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
             out.drive_action = DRIVE_ACTION_SOFT_STOP;
-            if ((uint32_t)(in.now_ms - State_Enter_Ms) >= Config.drop_verify_timeout_ms)
-            {
-                // Drop NOT confirmed inside own correct half -> do NOT unlock first green.
-                Clear_Cargo();
-                Camera_Near_Cmd = false;
-                Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-                break;
-            }
-            if (non_near_view_event || !in.camera_settled || Latest_Vision.camera_view != CAMERA_VIEW_NEAR)
-            {
-                Reset_Confirm_Streak();
-                break;
-            }
-            if (Vision_Accept_Counter == Confirm_Boundary_Accept_Id)
-            {
-                break;
-            }
-            Confirm_Boundary_Accept_Id = Vision_Accept_Counter;
-            if ((Latest_Vision.flags & VIS_FLAG_DROP_CONFIRMED) != 0U)
-            {
-                if (drop_unconfirmed_event)
-                {
-                    Confirm_Count = 0U;
-                }
-                if (++Confirm_Count >= Config.confirm_frames_required)
-                {
-                    if (!First_Green_Unlocked && !Cargo_Is_Casualty &&
-                        Cargo_Green == 1U && Cargo_Black == 0U && Cargo_Orange == 0U)
-                    {
-                        First_Green_Unlocked = true;
-                    }
-                    Delivered_Green = static_cast<uint8_t>(Delivered_Green + Cargo_Green);
-                    Delivered_Black = static_cast<uint8_t>(Delivered_Black + Cargo_Black);
-                    Delivered_Orange = static_cast<uint8_t>(Delivered_Orange + Cargo_Orange);
-                    Clear_Cargo();
-                    Record_Progress(in.now_ms, true);
-                    Camera_Near_Cmd = false;
-                    Enter_State(MISSION_SEARCH_TARGET, in.now_ms);
-                }
-            }
-            else
-            {
-                Confirm_Count = 0U;
-            }
         }
         break;
 
@@ -2065,6 +1912,28 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
 
     case MISSION_MATCH_FINISHED:
     case MISSION_FAULT_STOP:
+        Gate_Closed_Cmd = false;
+        Camera_Near_Cmd = false;
+        out.drive_action = DRIVE_ACTION_IDLE;
+        // 停稳且硬件正常时，再按一次 PA15 即可回到待机重新发车，无需每次按复位键。
+        if (in.button_pressed && in.hardware_ready && in.wheels_still && !in.chassis_active)
+        {
+            Config_Locked = false;
+            First_Green_Unlocked = false;
+            Delivered_Green = 0U;
+            Delivered_Black = 0U;
+            Delivered_Orange = 0U;
+            Consecutive_Escapes = 0U;
+            Match_Start_Ms = 0U;
+            Match_Final_Elapsed_Ms = 0U;
+            Vision_Outage_Active = false;
+            Interrupted_By_Stale_Vision = false;
+            Clear_Cargo();
+            Pre_Match_Wait_Servo_Apply = true;
+            Enter_State(MISSION_PRE_MATCH, in.now_ms);
+        }
+        break;
+
     default:
         Gate_Closed_Cmd = false;
         Camera_Near_Cmd = false;
@@ -2078,5 +1947,7 @@ Struct_Mission_Output Class_Rescue_Mission::Update(const Struct_Mission_Inputs &
     }
     out.gate_closed = Gate_Closed_Cmd;
     out.camera_near = Camera_Near_Cmd;
+    out.pitch_track_active = Pitch_Track_Active;
+    out.pitch_track_us = Pitch_Track_Target_Us;
     return out;
 }

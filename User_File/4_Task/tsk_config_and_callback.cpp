@@ -87,7 +87,7 @@ static const Struct_Chassis_Config Chassis_Drive_Config = {
     Drive_Wheel_Radius_M,
     Drive_Effective_Track_Width_M,
     M2006_Forward_Rpm * BASIC_MATH_RPM_TO_RADPS,
-    60.0f * BASIC_MATH_RPM_TO_RADPS,
+    120.0f * BASIC_MATH_RPM_TO_RADPS,
     M2006_Torque_Limit,
     0.78f,
     0.35f,
@@ -111,11 +111,13 @@ static constexpr uint16_t Remote_Knob_Pulse_Us(uint16_t value)
     return static_cast<uint16_t>(Servo_Min_Us + (pulse_range * offset + knob_range / 2U) / knob_range);
 }
 
-static constexpr uint16_t Gate_Open_Us = Remote_Knob_Pulse_Us(1587U);   // CH7 抬杆。
+static constexpr uint16_t Gate_Open_Us = 2100U;                        // 抬杆。
 static constexpr uint16_t Gate_Closed_Us = Remote_Knob_Pulse_Us(1017U);  // CH7 前杆水平。
-static constexpr uint16_t Pitch_Far_Us = Remote_Knob_Pulse_Us(964U);     // CH8 平视。
-static constexpr uint16_t Pitch_Near_Us = Remote_Knob_Pulse_Us(326U);    // CH8 俯视。
+static constexpr uint16_t Pitch_Far_Us = 1300U;                        // 平视。
+static constexpr uint16_t Pitch_Near_Us = 900U;                        // 俯视。
 static constexpr uint16_t Pitch_Mid_Us = Remote_Knob_Pulse_Us(517U);     // CH8 中间位置。
+static constexpr uint16_t Pitch_Open_Gate_Min_Us = 1150U;              // 抬杆时允许追踪的最低俯仰脉宽。
+static constexpr uint16_t Pitch_Open_Gate_Max_Us = 1550U;              // 抬杆时允许追踪的最高俯仰脉宽。
 static const Struct_Servo_Config Gate_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Gate_Open_Us, 2000.0f, 120U};
 static const Struct_Servo_Config Pitch_Servo_Config = {Servo_Min_Us, Servo_Max_Us, Pitch_Far_Us, 1800.0f, 150U};
 static Class_PWM_Servo Gate_Servo;
@@ -957,7 +959,10 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
 {
     const Struct_Drive_Sensor_Snapshot &snap = *ctx.snap;
     const uint16_t desired_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
-    const uint16_t desired_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
+    const bool pitch_tracking_prev = Rescue_Mission.Is_Pitch_Track_Active();
+    const uint16_t desired_pitch_us =
+        pitch_tracking_prev ? Rescue_Mission.Get_Pitch_Track_Us()
+                            : (Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us);
 
     ctx.prev_state = Rescue_Mission.Get_State();
     Struct_Sbus_Input remote_input{};
@@ -987,8 +992,9 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
     mission_in.chassis_stalled = Chassis_Drive.Is_Stalled();
     mission_in.gate_settled = ctx.servos_ready_commit && Gate_Servo.Is_Settled() &&
                               (Gate_Servo.Get_Target_Us() == desired_gate_us);
-    mission_in.camera_settled = ctx.servos_ready_commit && Pitch_Servo.Is_Settled() &&
-                                (Pitch_Servo.Get_Target_Us() == desired_pitch_us);
+    mission_in.camera_settled =
+        ctx.servos_ready_commit &&
+        (pitch_tracking_prev || (Pitch_Servo.Is_Settled() && (Pitch_Servo.Get_Target_Us() == desired_pitch_us)));
     mission_in.forward_delta_m = ctx.forward_delta_m;
     mission_in.yaw_delta_rad = ctx.yaw_delta_rad;
     mission_in.motor_feedback_seq[0] = snap.fb_seq[0];
@@ -1021,9 +1027,24 @@ static void Drive_Step_Mission_And_Actuators_Locked(Struct_Drive_Commit_Context 
         const bool remote_actuators = remote_selected && Remote_Drive.Has_Actuator_Control();
         const bool gate_closed = remote_actuators ? remote_input.left_switch < Class_Remote_Drive::Switch_Low_Threshold
                                                   : ctx.cmd.gate_closed;
-        Gate_Servo.Set_Target_Us(gate_closed ? Gate_Closed_Us : Gate_Open_Us);
-        Pitch_Servo.Set_Target_Us(remote_actuators ? Remote_Pitch_Switch_Us(remote_input.right_switch)
-                                                   : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us));
+        // 联锁规则：抬杆时俯仰限位在 [1150, 1550] us（允许上下追踪但不低于 1150 us）；
+        // 前杆完全放平到位后允许全范围俯视；请求抬杆时若相机低于 1150 us 则先抬回再抬杆。
+        const bool gate_is_flat = gate_closed && Gate_Servo.Is_Settled() &&
+                                  (Gate_Servo.Get_Target_Us() == Gate_Closed_Us) &&
+                                  (Gate_Servo.Get_Current_Us() == Gate_Closed_Us);
+        const uint16_t mission_pitch_us =
+            ctx.cmd.pitch_track_active ? ctx.cmd.pitch_track_us
+                                       : (ctx.cmd.camera_near ? Pitch_Near_Us : Pitch_Far_Us);
+        const uint16_t requested_pitch_us = remote_actuators ? Remote_Pitch_Switch_Us(remote_input.right_switch)
+                                                             : mission_pitch_us;
+        const uint16_t safe_pitch_us =
+            gate_is_flat ? requested_pitch_us
+                         : std::clamp<uint16_t>(requested_pitch_us, Pitch_Open_Gate_Min_Us, Pitch_Open_Gate_Max_Us);
+        const bool camera_safe_for_open = (Pitch_Servo.Get_Current_Us() >= Pitch_Open_Gate_Min_Us);
+        const bool effective_gate_closed = gate_closed || !camera_safe_for_open;
+
+        Gate_Servo.Set_Target_Us(effective_gate_closed ? Gate_Closed_Us : Gate_Open_Us);
+        Pitch_Servo.Set_Target_Us(safe_pitch_us);
         Gate_Servo.Update_1ms();
         Pitch_Servo.Update_1ms();
     }
@@ -1217,7 +1238,10 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
 
     const bool pub_rx_ok = ctx.uart_rx_healthy && Vision_Channel_Is_Live_Ok(Vision_Rx_Channels[Active_Vision_Transport]);
     const uint16_t pub_gate_us = Rescue_Mission.Is_Gate_Closed_Cmd() ? Gate_Closed_Us : Gate_Open_Us;
-    const uint16_t pub_pitch_us = Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us;
+    const bool pub_pitch_tracking = Rescue_Mission.Is_Pitch_Track_Active();
+    const uint16_t pub_pitch_us =
+        pub_pitch_tracking ? Rescue_Mission.Get_Pitch_Track_Us()
+                           : (Rescue_Mission.Is_Camera_Near_Cmd() ? Pitch_Near_Us : Pitch_Far_Us);
     uint16_t status_flags = 0U;
     if (Rescue_Mission.Is_Config_Locked()) { status_flags |= TEL_FLAG_CONFIG_LOCKED; }
     if (ctx.battery_ready) { status_flags |= TEL_FLAG_BATTERY_OK; }
@@ -1231,7 +1255,8 @@ static void Drive_Publish_Telemetry_And_Led_Locked(const Struct_Drive_Commit_Con
         status_flags |= TEL_FLAG_GATE_SETTLED;
     }
     if (Rescue_Mission.Is_Camera_Near_Cmd()) { status_flags |= TEL_FLAG_CAMERA_NEAR; }
-    if (ctx.servos_ready_commit && Pitch_Servo.Is_Settled() && Pitch_Servo.Get_Target_Us() == pub_pitch_us)
+    if (ctx.servos_ready_commit &&
+        (pub_pitch_tracking || (Pitch_Servo.Is_Settled() && Pitch_Servo.Get_Target_Us() == pub_pitch_us)))
     {
         status_flags |= TEL_FLAG_CAMERA_SETTLED;
     }
