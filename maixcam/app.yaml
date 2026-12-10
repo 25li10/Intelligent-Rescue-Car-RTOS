@@ -1,9 +1,13 @@
-id: test1128
-name: test1128
+id: rescue
+name: 救援
+name[zh]: 救援视觉
 version: 1.0.0
-author: '1'
+author: 张金正
 icon: ''
-desc: '1'
+desc: >-
+  MaixCAM rescue-car vision front-end with touch team/zone setup and dual serial
+  link.
+desc[zh]: 救援小车视觉端，触屏选边/选出发区，USB CDC 与 UART1 双链路自适应。
 files:
   - __init__.py
   - capture_dataset.py

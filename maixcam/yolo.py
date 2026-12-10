@@ -13,7 +13,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 from .config import RescueVisionConfig
 from .vision import (
     Blob,
-    _find_blobs_unit_stride,
+    _find_blobs_fast,
     _merge_adjacent_unknowns,
     _min_area_for_label,
     _rect_intersection,
@@ -341,7 +341,7 @@ def extract_lab_surfaces(
         }
         if roi is not None:
             kwargs["roi"] = roi
-        found = _find_blobs_unit_stride(img, [tuple(thresh)], **kwargs)
+        found = _find_blobs_fast(img, [tuple(thresh)], x_stride=2, y_stride=2, **kwargs)
         for item in found:
             bx = int(item.x())
             by = int(item.y())
@@ -384,9 +384,11 @@ def refine_yolo_zone_with_lab(
     zone_thresh = cfg.lab_thresholds.get(zone.label)
     if zone_thresh and zw >= 16 and zh >= 10:
         min_half_px = max(20, min(cfg.min_block_pixels, int(0.04 * zw * zh)))
-        raw_mats = _find_blobs_unit_stride(
+        raw_mats = _find_blobs_fast(
             img,
             [tuple(zone_thresh)],
+            x_stride=2,
+            y_stride=2,
             roi=(zx1, zy1, zw, zh),
             pixels_threshold=min_half_px,
             area_threshold=min_half_px,
@@ -429,9 +431,11 @@ def refine_yolo_zone_with_lab(
         rw = max(1, int(0.50 * zw))
         rh = max(1, int(0.76 * zh))
         min_bar_px = max(12, int(0.008 * zw * zh))
-        raw_bars = _find_blobs_unit_stride(
+        raw_bars = _find_blobs_fast(
             img,
             [tuple(black_thresh)],
+            x_stride=2,
+            y_stride=2,
             roi=(rx1, ry1, rw, rh),
             pixels_threshold=min_bar_px,
             area_threshold=min_bar_px,
@@ -482,9 +486,11 @@ def refine_yolo_zone_with_lab(
         search_h = search_y2 - search_y1
         if search_h >= 2:
             core_min_px = max(12, cfg.min_ramp_pixels // 5)
-            core_blobs = _find_blobs_unit_stride(
+            core_blobs = _find_blobs_fast(
                 img,
                 [tuple(purple_thresh)],
+                x_stride=2,
+                y_stride=1,
                 roi=(mid_x, search_y1, mid_w, search_h),
                 pixels_threshold=core_min_px,
                 area_threshold=core_min_px,
@@ -499,9 +505,11 @@ def refine_yolo_zone_with_lab(
                     strip_x1 = max(0, zx1 - 4)
                     strip_x2 = min(fw, zx2 + 4)
                     strip_y2 = min(search_y2, cy2 + 2)
-                    full_blobs = _find_blobs_unit_stride(
+                    full_blobs = _find_blobs_fast(
                         img,
                         [tuple(purple_thresh)],
+                        x_stride=2,
+                        y_stride=1,
                         roi=(strip_x1, cy1, max(1, strip_x2 - strip_x1), max(1, strip_y2 - cy1)),
                         pixels_threshold=cfg.min_ramp_pixels,
                         area_threshold=cfg.min_ramp_pixels,
@@ -539,9 +547,11 @@ def extract_lab_cyan_backup(
     added: List[Blob] = []
     known_cyan = list(existing_cyan)
     for roi in scan_rois:
-        found = _find_blobs_unit_stride(
+        found = _find_blobs_fast(
             img,
             [tuple(cyan_thresh)],
+            x_stride=2,
+            y_stride=2,
             roi=roi,
             pixels_threshold=cfg.min_hazard_pixels,
             area_threshold=cfg.min_hazard_pixels,
@@ -584,13 +594,66 @@ def extract_lab_unknown_backup(
     cfg: RescueVisionConfig,
     known_objects: Sequence[Blob],
     surface_blobs: Sequence[Blob],
+    include_drop_roi: bool = False,
 ) -> List[Blob]:
-    """Fast inverted-floor near-ROI check for obstacles YOLO was not trained on."""
+    """Fast near-ROI check for obstacles YOLO was not trained on."""
+    corral_roi = cfg.near_corral_roi
+    sweep_roi = cfg.near_sweep_roi
+
+    if hasattr(img, "crop") and hasattr(img, "binary"):
+        scan_rois: List[Tuple[int, int, int, int]] = [tuple(corral_roi), tuple(sweep_roi)]
+        if include_drop_roi:
+            scan_rois.append(tuple(cfg.near_drop_roi))
+        known_thresholds = [list(cfg.arena_floor_lab)]
+        for lbl in _BLOCK_LABELS:
+            if lbl in cfg.lab_thresholds:
+                known_thresholds.append(list(cfg.lab_thresholds[lbl]))
+        for lbl in _SURFACE_LABELS:
+            if lbl in cfg.lab_thresholds:
+                known_thresholds.append(list(cfg.lab_thresholds[lbl]))
+        black = [(0, 40, -128, 127, -128, 127)]
+        out: List[Blob] = []
+        for rx, ry, rw, rh in scan_rois:
+            mask = img.crop(rx, ry, rw, rh).binary(known_thresholds, invert=False, copy=True)
+            found = _find_blobs_fast(
+                mask,
+                black,
+                x_stride=2,
+                y_stride=2,
+                pixels_threshold=cfg.min_hazard_pixels,
+                area_threshold=cfg.min_hazard_pixels,
+                merge=False,
+            )
+            for item in found:
+                ux = rx + int(item.x())
+                uy = ry + int(item.y())
+                uw = max(1, int(item.w()))
+                uh = max(1, int(item.h()))
+                upx = int(item.pixels())
+                if upx >= cfg.min_hazard_pixels:
+                    out.append(
+                        Blob(
+                            label="unknown",
+                            x=ux,
+                            y=uy,
+                            w=uw,
+                            h=uh,
+                            pixels=upx,
+                            density=min(1.0, upx / float(uw * uh)),
+                            in_corral=_rects_intersect(ux, uy, uw, uh, *corral_roi),
+                            in_sweep=_rects_intersect(ux, uy, uw, uh, *sweep_roi),
+                            from_yolo=False,
+                        )
+                    )
+        return out
+
     raw_fg: List[Blob] = []
-    for roi in (tuple(cfg.near_corral_roi), tuple(cfg.near_sweep_roi)):
-        found = _find_blobs_unit_stride(
+    for roi in (tuple(corral_roi), tuple(sweep_roi)):
+        found = _find_blobs_fast(
             img,
             [tuple(cfg.arena_floor_lab)],
+            x_stride=2,
+            y_stride=2,
             roi=roi,
             pixels_threshold=cfg.min_hazard_pixels,
             area_threshold=cfg.min_hazard_pixels,
@@ -617,8 +680,6 @@ def extract_lab_unknown_backup(
     if not unknowns:
         return []
     merged = _merge_adjacent_unknowns(unknowns)
-    corral_roi = cfg.near_corral_roi
-    sweep_roi = cfg.near_sweep_roi
     return [
         Blob(
             label="unknown",
@@ -628,12 +689,8 @@ def extract_lab_unknown_backup(
             h=u.h,
             pixels=u.pixels,
             density=u.density,
-            in_corral=_rects_intersect(
-                u.x, u.y, u.w, u.h, corral_roi[0], corral_roi[1], corral_roi[2], corral_roi[3]
-            ),
-            in_sweep=_rects_intersect(
-                u.x, u.y, u.w, u.h, sweep_roi[0], sweep_roi[1], sweep_roi[2], sweep_roi[3]
-            ),
+            in_corral=_rects_intersect(u.x, u.y, u.w, u.h, *corral_roi),
+            in_sweep=_rects_intersect(u.x, u.y, u.w, u.h, *sweep_roi),
             from_yolo=False,
         )
         for u in merged
@@ -783,27 +840,18 @@ class HybridVisionExtractor:
 
         blobs: List[Blob] = list(yolo_blobs) + list(surfaces)
 
-        # A YOLO zone is often one large box around both mats and the ramp. Check actual
-        # pixels before authorizing a drop; never let that box explain a foreign object.
-        drop_surfaces = [b for b in blobs if b.label in _SURFACE_LABELS]
-        if (scan_unknown_near and any(b.label in ("red_zone", "blue_zone") for b in drop_surfaces)
-                and any(b.label == "purple_ramp" for b in drop_surfaces)):
-            checked = extract_blobs_from_maix_image(aligned_img, self.cfg, scan_unknown_near=True,
-                                                    scan_surfaces=drop_surfaces)
-            # Only use this pass to veto a drop. Do not double-count cargo or substitute LAB zones.
-            blobs.extend(Blob("drop_obstacle", b.x, b.y, b.w, b.h, b.pixels, b.density)
-                         for b in checked if b.label in ("unknown", "cyan"))
-
         if self._active_backend == "hybrid" and scan_unknown_near:
             existing_cyan = [b for b in blobs if b.label == "cyan"]
             if self.cfg.hybrid_lab_cyan_backup:
                 blobs.extend(extract_lab_cyan_backup(aligned_img, self.cfg, existing_cyan))
             if self.cfg.hybrid_lab_unknown_backup:
                 known_objects = [b for b in blobs if b.label in _BLOCK_LABELS]
-                # Use ROI-scoped pixel-measured LAB surfaces (never density=1.0 YOLO boxes or
-                # full-frame hollow purple rings) so calibrated ramp/zone pixels do not trigger
-                # false unknowns while foreign objects sitting on top are still caught.
-                if lab_surfaces_for_unknown is not None:
+                has_drop_scene = any(b.label in ("red_zone", "blue_zone") for b in blobs) and any(
+                    b.label == "purple_ramp" for b in blobs
+                )
+                if hasattr(aligned_img, "crop") and hasattr(aligned_img, "binary"):
+                    near_surfaces: Sequence[Blob] = ()
+                elif lab_surfaces_for_unknown is not None:
                     near_surfaces = lab_surfaces_for_unknown
                 else:
                     near_surfaces = []
@@ -811,7 +859,15 @@ class HybridVisionExtractor:
                         near_surfaces.extend(
                             extract_lab_surfaces(aligned_img, self.cfg, _SURFACE_LABELS, roi=near_roi)
                         )
-                blobs.extend(extract_lab_unknown_backup(aligned_img, self.cfg, known_objects, near_surfaces))
+                blobs.extend(
+                    extract_lab_unknown_backup(
+                        aligned_img,
+                        self.cfg,
+                        known_objects,
+                        near_surfaces,
+                        include_drop_roi=has_drop_scene,
+                    )
+                )
 
         return blobs, aligned_img, True
 

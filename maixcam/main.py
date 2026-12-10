@@ -65,6 +65,22 @@ def _extract_motion_grid(img, width: int, height: int) -> list[int]:
 
 
 _CAMERA_BUFF_NUM = 3  # MaixCDK MMF default camera buffer queue depth
+_VIEW_NAMES = {0: "TR", 1: "FAR", 2: "NEAR"}
+_TARGET_NAMES = {0: "NONE", 1: "GREEN", 2: "BLACK", 3: "ORANGE", 4: "CYAN"}
+
+
+def _format_blobs_brief(blobs, limit: int = 5) -> str:
+    if not blobs:
+        return "[]"
+    parts = []
+    for b in blobs[:limit]:
+        if getattr(b, "score", None) is not None:
+            parts.append(f"{b.label}({b.x},{b.y},{b.w}x{b.h},{b.score:.2f})")
+        else:
+            parts.append(f"{b.label}({b.x},{b.y},{b.w}x{b.h},px={b.pixels})")
+    if len(blobs) > limit:
+        parts.append(f"+{len(blobs) - limit}")
+    return "[" + ", ".join(parts) + "]"
 
 
 def _camera_drain_frames(cam, configured_buff_num: int = _CAMERA_BUFF_NUM) -> int:
@@ -162,6 +178,10 @@ def run_maixcam(config_path: Path | None = None) -> None:
     last_hb_s = 0.0
     last_cfg_s = 0.0
     last_vis_s = 0.0
+    last_motion_s = -1e9
+    last_disp_s = -1e9
+    last_log_s = -1e9
+    motion_stalled = False
     prev_camera_near = False
     prev_camera_settled = False
     prev_gate_open_settled = False
@@ -356,9 +376,11 @@ def run_maixcam(config_path: Path | None = None) -> None:
         inst_fps = 1.0 / loop_dt
         fps_ema = inst_fps if fps_ema <= 0.0 else (0.85 * fps_ema + 0.15 * inst_fps)
 
-        if effective_camera_settled:
-            grid = _extract_motion_grid(aligned_img, cfg.motion_grid_w, cfg.motion_grid_h)
-            motion_stalled, _ = motion_estimator.update(grid, now_s, wheels_moving=wheels_moving)
+        if effective_camera_settled and wheels_moving:
+            if now_s - last_motion_s >= 0.10:
+                last_motion_s = now_s
+                grid = _extract_motion_grid(aligned_img, cfg.motion_grid_w, cfg.motion_grid_h)
+                motion_stalled, _ = motion_estimator.update(grid, now_s, wheels_moving=True)
         else:
             motion_estimator.reset()
             motion_stalled = False
@@ -384,7 +406,7 @@ def run_maixcam(config_path: Path | None = None) -> None:
 
         # 3. Poll touchscreen (locked automatically once MC02 confirms launch).
         tx, ty, pressed = ts.read()
-        ui.handle_touch(tx, ty, bool(pressed), telemetry)
+        touch_evt = ui.handle_touch(tx, ty, bool(pressed), telemetry)
         if ui.vision_mode_dirty and not (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED):
             ui.vision_mode_dirty = False
             try:
@@ -415,14 +437,36 @@ def run_maixcam(config_path: Path | None = None) -> None:
 
         if now_s - last_vis_s >= 0.05:
             last_vis_s = now_s
-            serial.write(encode_vision_state(tx_seq, vision_state), now_s)
+            vis_pkt = encode_vision_state(tx_seq, vision_state)
+            serial.write(vis_pkt, now_s)
             tx_seq = (tx_seq + 1) & 0xFF
+            if now_s - last_log_s >= 0.50:
+                last_log_s = now_s
+                vname = _VIEW_NAMES.get(vision_state.camera_view, str(vision_state.camera_view))
+                tname = _TARGET_NAMES.get(vision_state.target_type, str(vision_state.target_type))
+                print(
+                    f"[vis] {extractor.status_tag} {fps_ema:.1f}fps {serial.link_tag} | "
+                    f"view={vname} tgt={tname} err={vision_state.target_err_x_mrad}mrad "
+                    f"dist={vision_state.target_dist_mm}mm conf={vision_state.confidence} | "
+                    f"home={vision_state.home_err_x_mrad}mrad/{vision_state.home_dist_mm}mm | "
+                    f"corral G{vision_state.corral_green_cnt} B{vision_state.corral_black_cnt} "
+                    f"O{vision_state.corral_orange_cnt} C{vision_state.corral_cyan_cnt} "
+                    f"U{vision_state.corral_unknown_cnt} | flags=0x{vision_state.flags:04x} | "
+                    f"blobs={_format_blobs_brief(blobs)}",
+                    flush=True,
+                )
+                print(f"[tx] {vis_pkt.hex(' ')}", flush=True)
 
         # 5. Render camera feed + detections + calibrated ROIs + touchscreen UI.
-        disp_img = aligned_img.resize(disp.width(), disp.height())
-        backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps {serial.link_tag}"
-        render_touch_overlay(disp_img, ui, telemetry, blobs=blobs, cfg=cfg, backend_tag=backend_tag)
-        disp.show(disp_img)
+        #    Throttle software resize/overlay redraws (10 Hz while match-locked, 20 Hz in setup)
+        #    so CPU time goes to capture, inference, and 20 Hz protocol TX.
+        disp_interval = 0.10 if (telemetry.status_flags & TEL_FLAG_CONFIG_LOCKED) else 0.05
+        if touch_evt is not None or (now_s - last_disp_s) >= disp_interval:
+            last_disp_s = now_s
+            disp_img = aligned_img.resize(disp.width(), disp.height())
+            backend_tag = f"{extractor.status_tag} {fps_ema:.0f}fps {serial.link_tag}"
+            render_touch_overlay(disp_img, ui, telemetry, blobs=blobs, cfg=cfg, backend_tag=backend_tag)
+            disp.show(disp_img)
 
     serial.close()
 

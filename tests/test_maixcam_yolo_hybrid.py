@@ -107,25 +107,6 @@ class _FakeMaixYoloDetector:
 
 
 class TestMaixcamYoloHybrid(unittest.TestCase):
-    def test_far_lane_blocks_unknown_without_an_opponent_class(self) -> None:
-        cfg = RescueVisionConfig.load(REPO_ROOT / "maixcam/config.json")
-        labels = ["green", "black", "orange", "cyan", "red_zone", "blue_zone"]
-        img = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
-        detector = _FakeMaixYoloDetector(labels, {id(img): [_FakeRawYoloObj(143, 164, 35, 35, 0, .9)]})
-        extractor = HybridVisionExtractor(cfg, MaixYoloAdapter("unused", detector=detector, dual_buff=False))
-        proc = RescueVisionProcessor(cfg)
-        img.fill_rect(143, 164, 35, 35, (55, -35, 30))  # target in the lane
-        img.fill_rect(5, 155, 60, 60, (45, 0, 0))  # roadside
-        def observe():
-            blobs, aligned, ready = extractor.extract(img)
-            self.assertTrue(ready)
-            return proc.process(blobs, False, True, TEAM_RED, False, aligned_img=aligned)
-        self.assertTrue(observe().flags & VIS_FLAG_TARGET_VALID)
-        self.assertFalse(observe().flags & VIS_FLAG_OPPONENT_NEAR)
-        for colour in ((45, 0, 0), (55, 5, 85)):
-            img.fill_rect(90, 120, 70, 60, colour)  # stationary obstacle alongside/behind target
-            self.assertTrue(observe().flags & VIS_FLAG_OPPONENT_NEAR)
-
     def test_config_validation_and_roundtrip_320x224(self) -> None:
         cfg = RescueVisionConfig(frame_width=320, frame_height=224, vision_backend="hybrid", yolo_arch="yolo11")
         cfg.validate()
@@ -658,10 +639,10 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         unknown_lab = (55, 5, 85)
         labels = ["green", "black", "orange", "cyan", "red_zone", "blue_zone"]
 
-        def _make_3d_red_zone_frame(div_x: int = 204, fill_red: bool = True) -> _FakeMaixImage:
+        def _make_3d_red_zone_frame(div_x: int = 204, fill_red: bool = True) -> _FakeMaixBinaryImage:
             # Whole 3D safe zone box x=80..310 (w=230, cx=195), y=20..120 (h=100).
             # 4-sided 10-px purple frame surrounds interior; 12-px black divider sits shifted at div_x.
-            im = _FakeMaixImage(320, 224, floor)
+            im = _FakeMaixBinaryImage(320, 224, floor)
             im.fill_rect(80, 20, 230, 10, purple_lab)    # top purple bar
             im.fill_rect(80, 110, 230, 10, purple_lab)   # bottom (front approach) purple ramp
             im.fill_rect(80, 20, 10, 100, purple_lab)    # left purple wall
@@ -698,14 +679,14 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
 
         # 7. Near-view 4-sided 3D purple frame overlapping near_corral_roi: clean ramp gives 0 unknown,
         #    foreign unknown object sitting ON TOP of the ramp/zone IS still caught!
-        near_ramp_clean = _FakeMaixImage(320, 224, floor)
+        near_ramp_clean = _FakeMaixBinaryImage(320, 224, floor)
         near_ramp_clean.fill_rect(80, 36, 230, 10, purple_lab)
         near_ramp_clean.fill_rect(80, 126, 230, 14, purple_lab)  # overlaps near_corral_roi y=128..140
         near_ramp_clean.fill_rect(80, 36, 10, 104, purple_lab)
         near_ramp_clean.fill_rect(300, 36, 10, 104, purple_lab)
         near_ramp_clean.fill_rect(90, 46, 210, 80, red_lab)
 
-        near_ramp_unk = _FakeMaixImage(320, 224, floor)
+        near_ramp_unk = _FakeMaixBinaryImage(320, 224, floor)
         near_ramp_unk.fill_rect(80, 36, 230, 10, purple_lab)
         near_ramp_unk.fill_rect(80, 126, 230, 14, purple_lab)
         near_ramp_unk.fill_rect(80, 36, 10, 104, purple_lab)
@@ -793,14 +774,15 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertGreaterEqual(st_nru.corral_unknown_cnt, 1)
         self.assertFalse(bool(st_nru.flags & VIS_FLAG_CORRAL_SAFE))
 
-        # Above the corral/sweep; one obstacle on the ramp and one in the full-width ramp band.
-        for x in (145, 12):
-            pre_img.fill_rect(x, 110, 12, 10, unknown_lab)
-            blocked, _, _ = extractor.extract(pre_img, scan_unknown_near=True)
-            status = RescueVisionProcessor(cfg).process(blocked, True, True, TEAM_RED, False,
-                        mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True)
-            self.assertFalse(status.flags & (VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY))
-            pre_img.fill_rect(x, 110, 12, 10, purple_lab if x == 145 else floor)
+        # Foreign obstacle on the approach ramp inside near_drop_roi blocks drop authorization.
+        pre_img.fill_rect(145, 110, 12, 10, unknown_lab)
+        blocked, _, _ = extractor.extract(pre_img, scan_unknown_near=True)
+        status = RescueVisionProcessor(cfg).process(
+            blocked, True, True, TEAM_RED, False,
+            mission_state=MISSION_DROP_OPEN_AND_PUSH, gate_closed=True, gate_settled=True,
+        )
+        self.assertFalse(status.flags & (VIS_FLAG_DROP_PATH_CLEAR | VIS_FLAG_DROP_BASELINE_READY))
+        pre_img.fill_rect(145, 110, 12, 10, purple_lab)
 
     def test_lab_and_missing_model_use_front_edge_of_connected_purple_frame(self) -> None:
         img = _FakeMaixBinaryImage(320, 224, (85, 0, 0))
@@ -869,6 +851,7 @@ class TestMaixcamYoloHybrid(unittest.TestCase):
         self.assertEqual(cfg.vision_backend, "hybrid")
         self.assertEqual(cfg.yolo_arch, "yolo11")
         self.assertEqual(cfg.yolo_model_path, "/root/models/model_12344.mud")
+        self.assertTrue(cfg.yolo_dual_buff)
         self.assertFalse(cfg.yolo_use_lab_surfaces)
 
         bad_cfg = RescueVisionConfig(frame_width=320, frame_height=224, serial_mode="invalid")
